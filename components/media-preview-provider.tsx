@@ -9,6 +9,9 @@ import { createMp4Transmuxer, isQuotaExceededError, type Mp4Transmuxer } from "@
 import { openRandomAccessAgeReader, type RandomAccessAgeReader } from "@/lib/random-access-age-reader";
 import { useCrypto } from "@/hooks/use-crypto";
 import { MediaPreviewModal } from "@/components/media-preview-modal";
+import { useFileDownload } from "@/components/file-download-provider";
+import { getPreviewFileType, type MemoryPreviewKind } from "@/lib/preview-file-type";
+import { downloadMemoryPreview } from "@/lib/memory-preview-download";
 
 export interface MediaPreviewTarget {
   metaFileId: string;
@@ -27,6 +30,8 @@ export interface MediaPreviewState {
   bufferedRanges: Array<{ start: number; end: number }>;
   mediaUrl: string | null;
   fallbackDownload: boolean;
+  memoryKind?: MemoryPreviewKind;
+  memoryMime?: string;
   error?: string;
 }
 
@@ -38,6 +43,8 @@ interface PreviewContextValue {
   requestReplay(time: number): Promise<void>;
   setMediaElement(element: HTMLMediaElement | null): void;
   reportMediaError(media: HTMLMediaElement): void;
+  reportViewerError(url: string, message: string): void;
+  closeViewer(url: string): void;
   clearMediaCache(): Promise<void>;
   encryptedPreviewDiskCacheEnabled: boolean;
   setEncryptedPreviewDiskCacheEnabled(enabled: boolean): void;
@@ -180,6 +187,7 @@ function waitForUpdateEnd(source: SourceBuffer, signal: AbortSignal) {
 
 export function MediaPreviewProvider({ children }: { children: React.ReactNode }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
+  const { downloadSettings } = useFileDownload();
   const [preview, setPreview] = useState<MediaPreviewState | null>(null);
   const [encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabledState] = useState(false);
   const cacheRef = useRef<MediaCache | null>(null);
@@ -197,7 +205,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
   const rangeAbortRef = useRef(new Set<AbortController>());
   const randomSeekRef = useRef<((time: number) => Promise<void>) | null>(null);
   const requestMp4PrefetchRef = useRef<(() => void) | null>(null);
-  const reportErrorRef = useRef<((error?: MediaError | null) => void) | null>(null);
+  const reportErrorRef = useRef<((error?: MediaError | Error | null) => void) | null>(null);
   const sessionRef = useRef(0);
   const appendStateRef = useRef({ session: 0, promise: Promise.resolve() });
   const timersRef = useRef(new Map<number, Set<number>>());
@@ -326,15 +334,27 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     await disposeCurrent();
     if (!current(session)) return;
 
-    const mime = mimeFor(target);
-    const mseMime = mime && typeof MediaSource !== "undefined"
+    const fileType = getPreviewFileType(target.displayName, target.mimeType)
+      ?? getPreviewFileType(target.originalFileName);
+    const memoryKind = fileType?.kind === "video" ? undefined : fileType?.kind;
+    const mime = memoryKind ? fileType?.mime : mimeFor(target) ?? fileType?.mime;
+    const mseMime = !memoryKind && mime && typeof MediaSource !== "undefined"
       ? mimeCandidates(mime).find((candidate) => MediaSource.isTypeSupported(candidate))
       : undefined;
     const isMp4 = mime === "video/mp4" || mime === "audio/mp4";
     const canTransmuxMp4 = isMp4 && typeof MediaSource !== "undefined";
-    const nativePlayable = !!mime && canUseNativePlayback(mime);
-    if (!mime || (!mseMime && !nativePlayable && !canTransmuxMp4)) {
-      setPreview({ target, stage: "failed", downloadedBytes: 0, expectedSize: target.expectedSize, bufferedRanges: [], mediaUrl: null, fallbackDownload: true, error: `This browser cannot play ${mime || "this file type"}.` });
+    const nativePlayable = !!mime && (!memoryKind || memoryKind === "audio") && canUseNativePlayback(mime);
+    const expectedSize = memoryKind && !Number.isSafeInteger(target.expectedSize) ? undefined : target.expectedSize;
+    const initial: MediaPreviewState = { target, stage: "preparing", downloadedBytes: 0, expectedSize, bufferedRanges: [], mediaUrl: null, fallbackDownload: false, memoryKind };
+    if (!mime || (memoryKind === "audio" && !nativePlayable) || (!memoryKind && !mseMime && !nativePlayable && !canTransmuxMp4)) {
+      setPreview({ ...initial, stage: "failed", fallbackDownload: true, error: `This browser cannot preview ${mime || "this file type"}.` });
+      return;
+    }
+    const limitMiB = memoryKind ? downloadSettings[`${memoryKind}PreviewMiB`] : 0;
+    const limitBytes = limitMiB * 1024 * 1024;
+    const sizeError = `This file exceeds the ${limitMiB} MiB preview limit. Use Download to open it.`;
+    if (memoryKind && expectedSize !== undefined && expectedSize > limitBytes) {
+      setPreview({ ...initial, stage: "failed", fallbackDownload: true, error: sizeError });
       return;
     }
     const identity = getPassphrase();
@@ -376,23 +396,53 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         await activeEncryptedPreviewCache.delete();
         activeEncryptedPreviewCache.terminate();
       }
-      if (sessionRef.current === session) setPreview({ target, stage: "failed", downloadedBytes: downloadedRef.current, expectedSize: target.expectedSize, bufferedRanges: [], mediaUrl: null, fallbackDownload: true, error: message });
+      const downloadedBytes = downloadedRef.current;
+      if (sessionRef.current === session) {
+        setPreview((state) => sessionRef.current === session ? {
+          ...initial, expectedSize: state?.expectedSize ?? expectedSize, stage: "failed", downloadedBytes, fallbackDownload: true, error: message,
+        } : state);
+      }
     };
 
     abortRef.current = controller;
     playbackModeRef.current = "mse";
     targetRef.current = target;
     downloadedRef.current = 0;
-    const handleMediaError = (mediaError?: MediaError | null) => {
+    const handleMediaError = (mediaError?: MediaError | Error | null) => {
       if (!current(session, controller.signal)) return;
-      const message = mediaElementErrorMessage(mediaError);
+      const message = mediaError instanceof Error ? mediaError.message : mediaElementErrorMessage(mediaError);
       if (!message) return;
       void fail(new Error(message));
     };
     reportErrorRef.current = handleMediaError;
-    setPreview({ target, stage: "preparing", downloadedBytes: 0, expectedSize: target.expectedSize, bufferedRanges: [], mediaUrl: null, fallbackDownload: false });
+    setPreview(initial);
     let sequentialPayloadSource: ReturnType<typeof createDirectPayloadSource> | null = null;
     try {
+      if (memoryKind) {
+        const blob = await downloadMemoryPreview({
+          identity,
+          metaFileId: target.metaFileId,
+          mime,
+          maxBytes: limitBytes,
+          requestsPerDownload: downloadSettings.requestsPerDownload,
+          signal: controller.signal,
+          onProgress: (downloadedBytes, expectedSize) => {
+            if (!current(session, controller.signal)) return;
+            downloadedRef.current = downloadedBytes;
+            setPreview((state) => current(session, controller.signal) && state
+              ? { ...state, stage: "downloading", downloadedBytes, expectedSize }
+              : state);
+          },
+        });
+        if (!current(session, controller.signal)) return;
+        const mediaUrl = URL.createObjectURL(blob);
+        objectUrlRef.current = mediaUrl;
+        setPreview((state) => current(session, controller.signal) && state
+          ? { ...state, stage: "complete", mediaUrl, memoryMime: mime }
+          : state);
+        return;
+      }
+
       if (canTransmuxMp4) {
         if (encryptedPreviewDiskCacheEnabled) {
           const candidate = new EncryptedPreviewCache();
@@ -828,7 +878,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       const reader = decrypted.content.getReader();
       if (usingNative) playbackModeRef.current = "native";
       reportErrorRef.current = (error) => {
-        if (error?.code === MediaError.MEDIA_ERR_ABORTED) return;
+        if (!(error instanceof Error) && error?.code === MediaError.MEDIA_ERR_ABORTED) return;
         if (cache && !usingNative && current(session, controller.signal)) {
           switchToNativeFallback();
         } else {
@@ -909,11 +959,14 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     } finally {
       sequentialPayloadSource?.close();
     }
-  }, [cancelTimers, clearMediaCache, current, disposeCurrent, encryptedPreviewDiskCacheEnabled, enqueueAppend, getPassphrase, schedule]);
+  }, [cancelTimers, clearMediaCache, current, disposeCurrent, downloadSettings, encryptedPreviewDiskCacheEnabled, enqueueAppend, getPassphrase, schedule]);
 
   const setMediaElement = useCallback((element: HTMLMediaElement | null) => { mediaElementRef.current = element; }, []);
   const reportMediaError = useCallback((media: HTMLMediaElement) => {
     if (media.error && media.src === objectUrlRef.current) reportErrorRef.current?.(media.error);
+  }, []);
+  const reportViewerError = useCallback((url: string, message: string) => {
+    if (url === objectUrlRef.current) reportErrorRef.current?.(new Error(message));
   }, []);
 
   const requestReplay = useCallback(async (time: number) => {
@@ -999,7 +1052,10 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
   }, [cancelTimers, current, enqueueSourceOperation, schedule]);
 
   const closePreview = useCallback(async () => { await clearMediaCache(); }, [clearMediaCache]);
-  return <PreviewContext.Provider value={{ preview, openPreview, closePreview, updateBufferedRanges, requestReplay, setMediaElement, reportMediaError, clearMediaCache, encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled }}>
+  const closeViewer = useCallback((url: string) => {
+    if (objectUrlRef.current === url) void closePreview();
+  }, [closePreview]);
+  return <PreviewContext.Provider value={{ preview, openPreview, closePreview, updateBufferedRanges, requestReplay, setMediaElement, reportMediaError, reportViewerError, closeViewer, clearMediaCache, encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled }}>
     {children}
     <MediaPreviewModal />
   </PreviewContext.Provider>;

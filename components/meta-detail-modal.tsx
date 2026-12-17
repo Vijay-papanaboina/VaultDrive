@@ -33,7 +33,7 @@ import { Button } from "@/components/ui/button";
 import { FileDownloadButton } from "@/components/file-download-button";
 import { FileDeleteButton } from "@/components/file-delete-button";
 import { MediaPreviewButton } from "@/components/media-preview-button";
-import { inferMimeType } from "@/lib/crypto";
+import { getPreviewFileType } from "@/lib/preview-file-type";
 import { useFileDelete } from "@/components/file-delete-provider";
 
 interface MetaDetailModalProps {
@@ -314,8 +314,11 @@ function MetaDetailContent({
   }
 
   const { details, originalFileName, driveFile } = meta;
-  const mediaMime = (details.extra?.mime_type as string | undefined) || inferMimeType(details.name || originalFileName);
-  const isMedia = !!mediaMime?.startsWith("audio/") || !!mediaMime?.startsWith("video/");
+  const previewType = getPreviewFileType(details.name || originalFileName, details.extra?.mime_type)
+    ?? getPreviewFileType(originalFileName);
+  const previewSize = details.extra?.size_bytes !== undefined
+    ? Number(details.extra.size_bytes)
+    : previewType?.kind === "video" ? Number(driveFile.size) : undefined;
   return (
     <div className="flex max-h-[95vh] w-full flex-col md:h-[75vh] md:flex-row">
       <div className="relative flex min-h-[260px] flex-1 items-center justify-center bg-black/95 p-4 md:min-h-0">
@@ -361,7 +364,7 @@ function MetaDetailContent({
         {!isEditing ? (
           <>
             <div className="flex flex-wrap gap-2">
-              {isMedia && <MediaPreviewButton target={{ metaFileId: driveFile.id, displayName: details.name || originalFileName, originalFileName, mimeType: mediaMime, expectedSize: details.extra?.size_bytes !== undefined ? Number(details.extra.size_bytes) : Number(driveFile.size) }} showLabel className="flex-1 justify-center" />}
+              {previewType && <MediaPreviewButton target={{ metaFileId: driveFile.id, displayName: details.name || originalFileName, originalFileName, mimeType: previewType.mime, expectedSize: previewSize }} showLabel className="flex-1 justify-center" />}
               <FileDownloadButton
                 target={{
                   metaFileId: driveFile.id,

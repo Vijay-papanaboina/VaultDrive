@@ -13,6 +13,7 @@ import {
   DEFAULT_DOWNLOAD_SETTINGS,
   DOWNLOAD_SETTINGS_MAX_VALUE,
   DOWNLOAD_SETTINGS_MIN_VALUE,
+  PREVIEW_SIZE_LIMITS_MIB,
   type DownloadSettings,
 } from "@/lib/download-settings";
 import { SlidersHorizontal } from "lucide-react";
@@ -35,14 +36,14 @@ export function DownloadSettingsDialog({ isOpen, onClose }: DownloadSettingsDial
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent id="download-settings-dialog" className="sm:max-w-xl border-white/10 bg-background/95 backdrop-blur-xl">
+      <DialogContent id="download-settings-dialog" className="max-h-[90dvh] overflow-y-auto border-white/10 bg-background/95 backdrop-blur-xl sm:max-w-xl">
         <DialogHeader>
           <div className="mb-1 flex h-10 w-10 items-center justify-center rounded-xl border border-violet-500/30 bg-violet-500/15">
             <SlidersHorizontal className="h-5 w-5 text-violet-400" />
           </div>
-          <DialogTitle className="text-foreground">Download settings</DialogTitle>
+          <DialogTitle className="text-foreground">Download and preview settings</DialogTitle>
           <DialogDescription className="text-muted-foreground text-xs leading-normal">
-            Adjust how many files and direct range requests can run at once.
+            Adjust transfer concurrency and the maximum file size for local previews.
           </DialogDescription>
         </DialogHeader>
 
@@ -72,6 +73,36 @@ export function DownloadSettingsDialog({ isOpen, onClose }: DownloadSettingsDial
             >
               {values.map((value) => <option key={value} value={value}>{value}</option>)}
             </select>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <h3 className="text-sm font-medium text-foreground">Maximum preview sizes</h3>
+          <div className="grid gap-4 sm:grid-cols-3">
+            {([
+              ["imagePreviewMiB", "Images"],
+              ["audioPreviewMiB", "Audio"],
+              ["pdfPreviewMiB", "PDFs"],
+            ] as const).map(([key, label]) => (
+              <div key={key} className="flex flex-col gap-1.5">
+                <label htmlFor={key} className="text-xs font-medium text-foreground">
+                  {label} (MiB)
+                </label>
+                <input
+                  id={key}
+                  type="number"
+                  min={PREVIEW_SIZE_LIMITS_MIB[key].min}
+                  max={PREVIEW_SIZE_LIMITS_MIB[key].max}
+                  step={1}
+                  value={downloadSettings[key]}
+                  onChange={(event) => updateSetting(key, event.target.value)}
+                  className="h-10 w-full rounded-lg border border-white/10 bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+                <span className="text-[11px] text-muted-foreground">
+                  {PREVIEW_SIZE_LIMITS_MIB[key].min} to {PREVIEW_SIZE_LIMITS_MIB[key].max} MiB
+                </span>
+              </div>
+            ))}
           </div>
         </div>
 

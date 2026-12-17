@@ -7,7 +7,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { FileDownloadButton } from "@/components/file-download-button";
 import { FileDeleteButton } from "@/components/file-delete-button";
 import { MediaPreviewButton } from "@/components/media-preview-button";
-import { inferMimeType } from "@/lib/crypto";
+import { getPreviewFileType } from "@/lib/preview-file-type";
 import type { ProgressiveMetaFile } from "@/types";
 import {
   Calendar,
@@ -65,8 +65,11 @@ export const MetaCard = memo(
     // `originalFileName` is the opaque Drive sidecar stem until the payload is
     // downloaded. The decrypted card name is the useful fallback for CLI files
     // that predate the browser's mime_type field.
-    const mediaMime = (details?.extra?.mime_type as string | undefined) || inferMimeType(details?.name || originalFileName);
-    const isMedia = !!mediaMime?.startsWith("audio/") || !!mediaMime?.startsWith("video/");
+    const previewType = getPreviewFileType(details?.name || originalFileName, details?.extra?.mime_type)
+      ?? getPreviewFileType(originalFileName);
+    const previewSize = details?.extra?.size_bytes !== undefined
+      ? Number(details.extra.size_bytes)
+      : previewType?.kind === "video" ? Number(driveFile.size) : undefined;
 
     return (
       <Card
@@ -110,7 +113,7 @@ export const MetaCard = memo(
             <div className="absolute right-2.5 top-2.5 z-10 flex gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
               {decrypted && !decryptError && (
                 <>
-                  {isMedia && <MediaPreviewButton target={{ metaFileId: driveFile.id, displayName: details?.name ?? originalFileName, originalFileName, mimeType: mediaMime, expectedSize: details?.extra?.size_bytes !== undefined ? Number(details.extra.size_bytes) : Number(driveFile.size) }} />}
+                  {previewType && <MediaPreviewButton target={{ metaFileId: driveFile.id, displayName: details?.name ?? originalFileName, originalFileName, mimeType: previewType.mime, expectedSize: previewSize }} />}
                   <FileDownloadButton
                     target={{
                       metaFileId: driveFile.id,

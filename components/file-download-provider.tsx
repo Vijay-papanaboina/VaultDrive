@@ -8,6 +8,7 @@ import {
   DEFAULT_DOWNLOAD_SETTINGS,
   DOWNLOAD_SETTINGS_STORAGE_KEY,
   isDownloadSettingValue,
+  isPreviewSizeSettingValue,
   readDownloadSettings,
   type DownloadSettings,
 } from "@/lib/download-settings";
@@ -286,6 +287,15 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
       requestsPerDownload: isDownloadSettingValue(candidate.requestsPerDownload)
         ? candidate.requestsPerDownload
         : current.requestsPerDownload,
+      imagePreviewMiB: isPreviewSizeSettingValue("imagePreviewMiB", candidate.imagePreviewMiB)
+        ? candidate.imagePreviewMiB
+        : current.imagePreviewMiB,
+      audioPreviewMiB: isPreviewSizeSettingValue("audioPreviewMiB", candidate.audioPreviewMiB)
+        ? candidate.audioPreviewMiB
+        : current.audioPreviewMiB,
+      pdfPreviewMiB: isPreviewSizeSettingValue("pdfPreviewMiB", candidate.pdfPreviewMiB)
+        ? candidate.pdfPreviewMiB
+        : current.pdfPreviewMiB,
     };
     settingsRef.current = next;
     setDownloadSettingsState(next);

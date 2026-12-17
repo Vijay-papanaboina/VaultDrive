@@ -12,6 +12,9 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    "public/pdf-viewer/**",
+    "public/.pdf-viewer-stage-*/**",
+    "public/pdf-viewer.backup-*/**",
   ]),
 ]);
 

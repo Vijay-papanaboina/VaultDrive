@@ -109,10 +109,10 @@ export function CryptoProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  function registerSensitiveCleanup(cleanup: () => void | Promise<void>) {
+  const registerSensitiveCleanup = useCallback((cleanup: () => void | Promise<void>) => {
     cleanupRef.current.add(cleanup);
     return () => cleanupRef.current.delete(cleanup);
-  }
+  }, []);
 
   function clearPassphraseError() {
     setPassphraseError(null);

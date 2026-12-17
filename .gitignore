@@ -16,6 +16,9 @@
 # next.js
 /.next/
 /out/
+/public/pdf-viewer/
+/public/.pdf-viewer-stage-*/
+/public/pdf-viewer.backup-*/
 
 # production
 /build

@@ -20,6 +20,7 @@ All sensitive cryptographic operations, including passphrase-derived key creatio
 - **Rclone Selection & Export**: Select specific files to export an ID list and fetch your raw encrypted data from Google Drive using Rclone command-line utilities.
 - **Browser Downloads**: From the selection toolbar, choose between exporting `files.txt` or fetching encrypted payloads directly from Google Drive, decrypting, and saving the selected originals in the browser. Individual and selected-file downloads share configurable limits, defaulting to three active files and four ordered range requests per file, with per-file pause and resume controls. Paused files retain their progress and free a slot for waiting downloads. Recoverable read interruptions can Continue from the committed offset; write or integrity failures require discard and restart. A short-lived, read-only Google token is held only in the download source's memory.
 - **Streaming Media Preview**: MP4 previews fetch encrypted ranges directly from Google Drive and decrypt authenticated age records into MP4Box/MSE. Optional disk caching stores encrypted MP4 ranges; the normal MP4 path does not write plaintext to disk. Native/fallback formats use a direct encrypted stream and temporary plaintext browser storage where needed. Unsupported formats fall back to Download.
+- **Image, Audio, and PDF Previews**: The browser downloads and decrypts the full file in memory before opening PhotoSwipe, native audio controls, or the self-hosted PDF.js viewer. Set preview size limits in Download and preview settings. The defaults are 25 MiB for images, 100 MiB for audio, and 50 MiB for PDFs.
 - **Direct Encrypted Uploads**: Original payload and `.meta` ciphertext are uploaded directly to Google Drive resumable sessions. The browser sends no write bearer token; the server creates sessions and verifies metadata completion through small JSON control requests. Retry sessions live only in memory and are cleared by reload, reopening, or vault lock.
 - **Encrypted Metadata Editing**: Edit the fields stored in `details.json` or the thumbnail. A separate confirmed Trash action moves the verified pair to Google Drive Trash, including from a multi-selection.
 - **Modern UI/UX**: Built with Tailwind CSS v4 and Base UI, featuring custom scrollbars, micro-animations, and a highly polished dark mode.
@@ -44,6 +45,8 @@ For an in-depth look at how the system maintains zero-knowledge privacy while in
 3. [CLI Tools & Selection Export](./docs/tools.md) - Details on browser downloads, Rclone export, folder-flattening, and the local Node.js decryption/packaging script tools.
 
 ## Getting Started
+
+Use Node.js 22.18 or newer for the app and local preview tests.
 
 1. **Install Dependencies**:
    ```bash
@@ -78,6 +81,7 @@ For an in-depth look at how the system maintains zero-knowledge privacy while in
    # or
    pnpm dev
    ```
+   The first development run or production build downloads and verifies the pinned Mozilla PDF.js generic viewer release. The app serves the resulting assets locally from `public/pdf-viewer`.
 
 5. Open [http://localhost:3000](http://localhost:3000) to login via Google and access your encrypted drive.
 

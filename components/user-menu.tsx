@@ -136,7 +136,7 @@ function AgeKeysDialog({ isOpen, onClose, identity }: AgeKeysDialogProps) {
 export function UserMenu() {
   const router = useRouter();
   const { data: session } = useSession();
-  const { getPassphrase } = useCrypto();
+  const { getPassphrase, clearPassphrase } = useCrypto();
   const { encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled } = useMediaPreview();
   const mounted = useSyncExternalStore(() => () => {}, () => true, () => false);
   const [isKeysOpen, setIsKeysOpen] = useState(false);
@@ -191,7 +191,7 @@ export function UserMenu() {
             onClick={() => setIsDownloadSettingsOpen(true)}
           >
             <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground" />
-            Download settings
+            Download and preview settings
           </DropdownMenuItem>
           {identity && (
             <>
@@ -210,7 +210,10 @@ export function UserMenu() {
           <DropdownMenuItem
             id="sign-out-btn"
             className="gap-2 text-destructive focus:text-destructive cursor-pointer"
-            onClick={() => signOut({ fetchOptions: { onSuccess: () => { router.replace("/"); } } })}
+            onClick={() => signOut({ fetchOptions: { onSuccess: () => {
+              clearPassphrase();
+              router.replace("/");
+            } } })}
           >
             <LogOut className="h-3.5 w-3.5" />
             Sign out
