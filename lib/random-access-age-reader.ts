@@ -49,6 +49,24 @@ function abortError() {
   return new DOMException("Preview request was cancelled", "AbortError");
 }
 
+function abortableDelay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
+  return new Promise<void>((resolve, reject) => {
+    const finish = () => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const timer = setTimeout(finish, milliseconds);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+  });
+}
+
 function assertSafeInteger(value: number, message: string) {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error(message);
 }
@@ -331,36 +349,46 @@ export async function openRandomAccessAgeReader({ identity, metaFileId, signal, 
   const payloadSource = source ?? createDirectPayloadSource(metaFileId, { signal, fetchImpl });
   let encryptedPayloadSize: number | null = null;
   const fetchNetworkRange = async (start: number, end: number, requestSignal?: AbortSignal): Promise<EncryptedRange> => {
-    let response: Response;
-    try {
-      response = await payloadSource.fetch({ start, end }, requestSignal);
-    } catch (error) {
-      if (requestSignal?.aborted || signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
-        throw abortError();
+    const combinedSignal = requestSignal && signal
+      ? AbortSignal.any([signal, requestSignal])
+      : requestSignal ?? signal;
+    const bodyRetryDelays = [250, 750];
+    const isAborted = (error: unknown) =>
+      combinedSignal?.aborted || (error instanceof DOMException && error.name === "AbortError");
+
+    for (let attempt = 0; ; attempt++) {
+      // The source owns retries for requests and HTTP errors. Only retry here
+      // if a successful range response was interrupted while reading its body.
+      let response: Response;
+      try {
+        response = await payloadSource.fetch({ start, end }, combinedSignal);
+      } catch (error) {
+        if (isAborted(error)) throw abortError();
+        if (error instanceof PayloadTransportError) throw error;
+        throw new Error(`Could not read encrypted payload range: ${asError(error, "request failed").message}`);
       }
-      if (error instanceof PayloadTransportError) throw error;
-      throw new Error(`Could not read encrypted payload range: ${asError(error, "request failed").message}`);
-    }
-    if (response.status !== 206) throw new Error(`Payload range request failed (HTTP ${response.status}).`);
-    const range = parseContentRange(response.headers.get("Content-Range"));
-    const expectedEnd = Math.min(end, range.total - 1);
-    if (range.start !== start || range.end !== expectedEnd) throw new Error("Payload range response does not match the requested bytes.");
-    let body: ArrayBuffer;
-    try {
-      body = await response.arrayBuffer();
-    } catch (error) {
-      if (requestSignal?.aborted || signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
-        throw abortError();
+      if (response.status !== 206) throw new Error(`Payload range request failed (HTTP ${response.status}).`);
+      const range = parseContentRange(response.headers.get("Content-Range"));
+      const expectedEnd = Math.min(end, range.total - 1);
+      if (range.start !== start || range.end !== expectedEnd) throw new Error("Payload range response does not match the requested bytes.");
+
+      let body: ArrayBuffer | null = null;
+      try {
+        body = await response.arrayBuffer();
+      } catch (error) {
+        if (isAborted(error)) throw abortError();
       }
-      throw new PayloadTransportError("The encrypted payload response was interrupted.");
+      if (combinedSignal?.aborted) throw abortError();
+      if (body?.byteLength === range.end - range.start + 1) {
+        return { bytes: new Uint8Array(body), ...range };
+      }
+      if (attempt === bodyRetryDelays.length) {
+        throw new PayloadTransportError(body
+          ? "The encrypted payload response ended early."
+          : "The encrypted payload response was interrupted.");
+      }
+      await abortableDelay(bodyRetryDelays[attempt], combinedSignal);
     }
-    if (requestSignal?.aborted || signal?.aborted) throw abortError();
-    const bytes = new Uint8Array(body);
-    if (bytes.byteLength !== range.end - range.start + 1) {
-      if (requestSignal?.aborted || signal?.aborted) throw abortError();
-      throw new PayloadTransportError("The encrypted payload response ended early.");
-    }
-    return { bytes, ...range };
   };
 
   const fetchRange = async (start: number, end: number, requestSignal?: AbortSignal): Promise<EncryptedRange> => {

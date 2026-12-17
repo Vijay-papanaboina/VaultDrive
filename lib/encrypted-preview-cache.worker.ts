@@ -52,7 +52,11 @@ async function processMessage(message: RequestMessage) {
     if (message.type === "write" && message.key && message.bytes) {
       const handle = entries.get(message.key);
       if (!handle) throw new Error("Encrypted preview cache is not open");
-      handle.write(new Uint8Array(message.bytes), { at: message.offset ?? 0 });
+      const payload = new Uint8Array(message.bytes);
+      const written = handle.write(payload, { at: message.offset ?? 0 });
+      if (written !== payload.byteLength) {
+        throw new Error("Encrypted preview cache write was incomplete");
+      }
       handle.flush();
     }
     if (message.type === "read" && message.key) {

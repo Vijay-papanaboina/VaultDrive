@@ -41,11 +41,7 @@ export class MediaCache {
       const pending = this.pending.get(event.data.id);
       if (!pending) return;
       this.pending.delete(event.data.id);
-      if (event.data.ok) {
-        pending.resolve(event.data.file !== undefined
-          ? { file: event.data.file, snapshotKey: event.data.snapshotKey }
-          : event.data.bytes);
-      }
+      if (event.data.ok) pending.resolve(event.data.file ?? event.data.bytes);
       else pending.reject(new Error(event.data.error || "Media cache error"));
     };
     const fail = (error: unknown) => {
@@ -92,12 +88,12 @@ export class MediaCache {
   }
 
   async open(key: string) {
-    const cacheKey = key.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const cacheKey = `${safeKey}-${crypto.randomUUID()}`;
     if (this.key || this.ownsKey) throw new Error("Media cache is already open");
     this.bytes = 0;
     await MediaCache.serialize(async () => {
-      // A key has one cache owner at a time. This also prevents a second
-      // worker from truncating the first owner's OPFS file during open.
+      // Keep the backing file private to this preview after the writer closes.
       if (!MediaCache.claim(cacheKey)) throw new Error("Media cache is already in use");
       this.key = cacheKey;
       this.ownsKey = true;
@@ -105,8 +101,7 @@ export class MediaCache {
         await this.call("open", { key: cacheKey });
         MediaCache.touchManifest(cacheKey);
       } catch (error) {
-        // A failed open must not retain a key that could later be deleted by
-        // this non-owner after another instance claims it.
+        await this.call("delete", { key: cacheKey }).catch(() => undefined);
         const ownedKey = this.takeOwnership();
         if (ownedKey) MediaCache.release(ownedKey);
         throw error;
@@ -131,18 +126,11 @@ export class MediaCache {
     return new Uint8Array(buffer as ArrayBuffer);
   }
 
-  async snapshot() {
+  async finishWriting() {
     if (!this.key || !this.ownsKey) throw new Error("Media cache is not open");
-    const file = await this.call("snapshot", { key: this.key });
-    const result = file as { file?: unknown; snapshotKey?: unknown };
-    if (!result || !(result.file instanceof File) || typeof result.snapshotKey !== "string") {
-      throw new Error("Media cache snapshot was unavailable");
-    }
-    return { file: result.file, key: result.snapshotKey };
-  }
-
-  async releaseSnapshot(key: string) {
-    await this.call("releaseSnapshot", { key });
+    const file = await this.call("finish", { key: this.key });
+    if (!(file instanceof File)) throw new Error("The completed media cache was unavailable");
+    return file;
   }
 
   async close() {

@@ -15,7 +15,7 @@ function formatBytes(bytes: number) {
 }
 
 export function MediaPreviewModal() {
-  const { preview, closePreview, updateBufferedRanges, requestReplay, setMediaElement } = useMediaPreview();
+  const { preview, closePreview, updateBufferedRanges, requestReplay, setMediaElement, reportMediaError } = useMediaPreview();
   const mediaRef = useRef<HTMLMediaElement>(null);
   const [mountedMedia, setMountedMedia] = useState<HTMLMediaElement | null>(null);
   const previewId = preview?.target.metaFileId;
@@ -29,6 +29,7 @@ export function MediaPreviewModal() {
     const media = mountedMedia;
     if (!media || !previewId) return;
     setMediaElement(media);
+    if (media.error) reportMediaError(media);
     const sync = () => {
       const ranges = Array.from({ length: media.buffered.length }, (_, index) => ({ start: media.buffered.start(index), end: media.buffered.end(index) }));
       updateBufferedRanges(ranges);
@@ -42,11 +43,11 @@ export function MediaPreviewModal() {
       media.removeEventListener("waiting", sync);
       setMediaElement(null);
     };
-  }, [mountedMedia, previewId, setMediaElement, updateBufferedRanges]);
+  }, [mountedMedia, previewId, reportMediaError, setMediaElement, updateBufferedRanges]);
 
   const content = preview && !preview.fallbackDownload && preview.mediaUrl ? (
-    isVideo ? <video ref={mediaCallbackRef as RefCallback<HTMLVideoElement>} className="max-h-[76vh] w-full rounded-lg bg-black" src={preview.mediaUrl} controls playsInline preload="metadata" onSeeking={() => { const media = mediaRef.current; if (!media) return; const time = media.currentTime; for (let index = 0; index < media.buffered.length; index++) if (time >= media.buffered.start(index) && time <= media.buffered.end(index)) return; void requestReplay(time); }} />
-      : <audio ref={mediaCallbackRef as RefCallback<HTMLAudioElement>} className="w-full" src={preview.mediaUrl} controls preload="metadata" onSeeking={() => { const media = mediaRef.current; if (!media) return; const time = media.currentTime; for (let index = 0; index < media.buffered.length; index++) if (time >= media.buffered.start(index) && time <= media.buffered.end(index)) return; void requestReplay(time); }} />
+    isVideo ? <video ref={mediaCallbackRef as RefCallback<HTMLVideoElement>} className="max-h-[76vh] w-full rounded-lg bg-black" src={preview.mediaUrl} controls playsInline preload="metadata" onError={(event) => reportMediaError(event.currentTarget)} onSeeking={() => { const media = mediaRef.current; if (!media) return; const time = media.currentTime; for (let index = 0; index < media.buffered.length; index++) if (time >= media.buffered.start(index) && time <= media.buffered.end(index)) return; void requestReplay(time); }} />
+      : <audio ref={mediaCallbackRef as RefCallback<HTMLAudioElement>} className="w-full" src={preview.mediaUrl} controls preload="metadata" onError={(event) => reportMediaError(event.currentTarget)} onSeeking={() => { const media = mediaRef.current; if (!media) return; const time = media.currentTime; for (let index = 0; index < media.buffered.length; index++) if (time >= media.buffered.start(index) && time <= media.buffered.end(index)) return; void requestReplay(time); }} />
   ) : <div className="flex min-h-48 items-center justify-center rounded-lg border border-white/10 bg-black/30 p-6 text-center text-sm text-muted-foreground">{preview?.error || "Preparing preview…"}</div>;
 
   return <Dialog open={!!preview} onOpenChange={(open) => { if (!open) void closePreview(); }}>

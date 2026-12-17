@@ -5,7 +5,7 @@ import { decryptPayloadStream } from "@/lib/crypto";
 import { EncryptedPreviewCache } from "@/lib/encrypted-preview-cache";
 import { MediaCache } from "@/lib/media-cache";
 import { createDirectPayloadSource } from "@/lib/direct-payload-source";
-import { createMp4Transmuxer, type Mp4Transmuxer } from "@/lib/mp4-transmuxer";
+import { createMp4Transmuxer, isQuotaExceededError, type Mp4Transmuxer } from "@/lib/mp4-transmuxer";
 import { openRandomAccessAgeReader, type RandomAccessAgeReader } from "@/lib/random-access-age-reader";
 import { useCrypto } from "@/hooks/use-crypto";
 import { MediaPreviewModal } from "@/components/media-preview-modal";
@@ -37,6 +37,7 @@ interface PreviewContextValue {
   updateBufferedRanges(ranges: Array<{ start: number; end: number }>): void;
   requestReplay(time: number): Promise<void>;
   setMediaElement(element: HTMLMediaElement | null): void;
+  reportMediaError(media: HTMLMediaElement): void;
   clearMediaCache(): Promise<void>;
   encryptedPreviewDiskCacheEnabled: boolean;
   setEncryptedPreviewDiskCacheEnabled(enabled: boolean): void;
@@ -50,7 +51,10 @@ const MP4_BOOTSTRAP_RATIO = 0.01;
 const MP4_PRELOAD_RATIO = 0.05;
 const MP4_URGENT_REQUEST_BYTES = 256 * 1024;
 const MP4_PREFETCH_REQUEST_BYTES = 3 * 1024 * 1024;
-const MP4_PREFETCH_CONCURRENCY = 6;
+const MAX_MP4_PRELOAD_BYTES = 12 * 1024 * 1024;
+const MAX_TRANSMUX_QUEUE_BYTES = 16 * 1024 * 1024;
+const MAX_MP4_PARSER_HOPS = 128;
+const MP4_PREFETCH_CONCURRENCY = 3;
 function mimeFor(target: MediaPreviewTarget) {
   if (target.mimeType?.startsWith("audio/") || target.mimeType?.startsWith("video/")) return target.mimeType;
   const ext = target.originalFileName.toLowerCase().split(".").pop();
@@ -60,6 +64,7 @@ function mimeFor(target: MediaPreviewTarget) {
 function mp4PreloadBytes(originalSize: number, offset: number) {
   return Math.min(
     originalSize - offset,
+    MAX_MP4_PRELOAD_BYTES,
     Math.max(MP4_URGENT_REQUEST_BYTES, Math.ceil(originalSize * MP4_PRELOAD_RATIO)),
   );
 }
@@ -107,7 +112,7 @@ function waitForSourceOpen(source: MediaSource, signal: AbortSignal, addBuffer: 
   });
 }
 
-function appendBuffer(source: SourceBuffer, bytes: Uint8Array, signal: AbortSignal) {
+function appendBufferOnce(source: SourceBuffer, bytes: Uint8Array, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       source.removeEventListener("updateend", finish);
@@ -128,6 +133,35 @@ function appendBuffer(source: SourceBuffer, bytes: Uint8Array, signal: AbortSign
       reject(error instanceof Error ? error : new Error("Media append failed"));
     }
   });
+}
+
+async function appendBuffer(
+  source: SourceBuffer,
+  bytes: Uint8Array,
+  signal: AbortSignal,
+  getCurrentTime: () => number = () => 0,
+) {
+  try {
+    await appendBufferOnce(source, bytes, signal);
+  } catch (error) {
+    if (!isQuotaExceededError(error) || signal.aborted || !source.buffered.length) throw error;
+    const currentTime = Math.max(0, getCurrentTime());
+    const start = source.buffered.start(0);
+    const removeEnd = currentTime - 10 > start + 0.25 ? currentTime - 10 : currentTime - 2;
+    if (!(removeEnd > start + 0.25)) throw error;
+    if (source.updating) await waitForUpdateEnd(source, signal);
+    source.remove(start, removeEnd);
+    await waitForUpdateEnd(source, signal);
+    await appendBufferOnce(source, bytes, signal);
+  }
+}
+
+function mediaElementErrorMessage(error?: MediaError | null): string | null {
+  if (!error) return "The browser could not decode this media stream.";
+  if (error.code === MediaError.MEDIA_ERR_ABORTED) return null;
+  if (error.code === MediaError.MEDIA_ERR_NETWORK) return "Network error during media playback.";
+  if (error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) return "This media format or codec is not supported by your browser.";
+  return "The browser could not decode this media stream.";
 }
 
 function waitForUpdateEnd(source: SourceBuffer, signal: AbortSignal) {
@@ -158,12 +192,12 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
   const abortRef = useRef<AbortController | null>(null);
   const downloadedRef = useRef(0);
   const playbackModeRef = useRef<"mse" | "transmux" | "native">("mse");
-  const snapshotKeyRef = useRef<string | null>(null);
   const transmuxerRef = useRef<Mp4Transmuxer | null>(null);
   const randomReaderRef = useRef<RandomAccessAgeReader | null>(null);
   const rangeAbortRef = useRef(new Set<AbortController>());
   const randomSeekRef = useRef<((time: number) => Promise<void>) | null>(null);
   const requestMp4PrefetchRef = useRef<(() => void) | null>(null);
+  const reportErrorRef = useRef<((error?: MediaError | null) => void) | null>(null);
   const sessionRef = useRef(0);
   const appendStateRef = useRef({ session: 0, promise: Promise.resolve() });
   const timersRef = useRef(new Map<number, Set<number>>());
@@ -193,7 +227,6 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     const cache = cacheRef.current;
     const encryptedPreviewCache = encryptedPreviewCacheRef.current;
     const url = objectUrlRef.current;
-    const snapshotKey = snapshotKeyRef.current;
     const transmuxer = transmuxerRef.current;
     const randomReader = randomReaderRef.current;
     const rangeAborts = rangeAbortRef.current;
@@ -201,12 +234,12 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     cacheRef.current = null;
     encryptedPreviewCacheRef.current = null;
     objectUrlRef.current = null;
-    snapshotKeyRef.current = null;
     transmuxerRef.current = null;
     randomReaderRef.current = null;
     rangeAbortRef.current = new Set();
     randomSeekRef.current = null;
     requestMp4PrefetchRef.current = null;
+    reportErrorRef.current = null;
     mediaSourceRef.current = null;
     sourceBufferRef.current = null;
     targetRef.current = null;
@@ -220,7 +253,6 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     cancelTimers();
     if (url) URL.revokeObjectURL(url);
     if (cache) {
-      if (snapshotKey) await cache.releaseSnapshot(snapshotKey).catch(() => undefined);
       await cache.delete().catch(() => undefined);
       cache.terminate();
     }
@@ -269,6 +301,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
 
   const updateBufferedRanges = useCallback((ranges: Array<{ start: number; end: number }>) => {
     setPreview((state) => state ? { ...state, bufferedRanges: ranges } : state);
+    transmuxerRef.current?.retryQuota();
     requestMp4PrefetchRef.current?.();
   }, []);
 
@@ -283,7 +316,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
 
   const enqueueAppend = useCallback(async (session: number, source: SourceBuffer, bytes: Uint8Array, signal: AbortSignal) => {
     if (!current(session, signal)) throw abortedError();
-    return enqueueSourceOperation(session, () => appendBuffer(source, bytes, signal));
+    return enqueueSourceOperation(session, () => appendBuffer(source, bytes, signal, () => mediaElementRef.current?.currentTime ?? 0));
   }, [current, enqueueSourceOperation]);
 
   const openPreview = useCallback(async (target: MediaPreviewTarget) => {
@@ -313,19 +346,18 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       if (!current(session, controller.signal)) return;
       const message = error instanceof Error ? error.message : "Preview failed";
       const url = objectUrlRef.current;
-      const snapshotKey = snapshotKeyRef.current;
       const transmuxer = transmuxerRef.current;
       const randomReader = randomReaderRef.current;
       const activeEncryptedPreviewCache = encryptedPreviewCacheRef.current;
       const rangeAborts = rangeAbortRef.current;
       objectUrlRef.current = null;
-      snapshotKeyRef.current = null;
       transmuxerRef.current = null;
       randomReaderRef.current = null;
       encryptedPreviewCacheRef.current = null;
       rangeAbortRef.current = new Set();
       randomSeekRef.current = null;
       requestMp4PrefetchRef.current = null;
+      reportErrorRef.current = null;
       mediaSourceRef.current = null;
       sourceBufferRef.current = null;
       cancelTimers(session);
@@ -336,7 +368,6 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       if (abortRef.current === controller) abortRef.current = null;
       if (url) URL.revokeObjectURL(url);
       if (cache) {
-        if (snapshotKey) await cache.releaseSnapshot(snapshotKey).catch(() => undefined);
         await cache.delete().catch(() => undefined);
         cache.terminate();
         if (cacheRef.current === cache) cacheRef.current = null;
@@ -352,6 +383,13 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     playbackModeRef.current = "mse";
     targetRef.current = target;
     downloadedRef.current = 0;
+    const handleMediaError = (mediaError?: MediaError | null) => {
+      if (!current(session, controller.signal)) return;
+      const message = mediaElementErrorMessage(mediaError);
+      if (!message) return;
+      void fail(new Error(message));
+    };
+    reportErrorRef.current = handleMediaError;
     setPreview({ target, stage: "preparing", downloadedBytes: 0, expectedSize: target.expectedSize, bufferedRanges: [], mediaUrl: null, fallbackDownload: false });
     let sequentialPayloadSource: ReturnType<typeof createDirectPayloadSource> | null = null;
     try {
@@ -396,10 +434,16 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         await waitForSourceOpen(mediaSource, controller.signal, () => undefined);
         if (!current(session, controller.signal)) return;
 
-        const transmuxer = createMp4Transmuxer(mediaSource, controller.signal, () => {
-          if (!current(session, controller.signal) || playbackModeRef.current !== "transmux") return;
-          setPreview((state) => current(session, controller.signal) && state ? { ...state, stage: "playing" } : state);
-        });
+        const transmuxer = createMp4Transmuxer(
+          mediaSource,
+          controller.signal,
+          () => {
+            if (!current(session, controller.signal) || playbackModeRef.current !== "transmux") return;
+            setPreview((state) => current(session, controller.signal) && state ? { ...state, stage: "playing" } : state);
+          },
+          () => mediaElementRef.current?.currentTime ?? 0,
+          (error) => { void fail(error); },
+        );
         transmuxerRef.current = transmuxer;
         playbackModeRef.current = "transmux";
         let generation = 0;
@@ -408,8 +452,10 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         let prefetchOffset: number | null = null;
         let prefetchMode: "parser" | "seek" = "parser";
         let prefetchBudget = 0;
+        let parserHops = 0;
         let prefetchRunning = false;
         let reachedEnd = false;
+        let prefetchController = new AbortController();
         const fetchedRanges: Array<{ start: number; end: number }> = [];
         const requestedOffsets = new Map<number, number>();
         const recordFetchedRange = (start: number, length: number) => {
@@ -494,11 +540,12 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
           return true;
         };
         const pumpPrefetch = async (): Promise<void> => {
-          if (prefetchRunning || prefetchOffset === null || prefetchBudget <= 0 || reachedEnd || !current(session, controller.signal)) return;
+          if (prefetchRunning || prefetchOffset === null || (transmuxer.ready && prefetchBudget <= 0) || reachedEnd || !current(session, controller.signal)) return;
+          const requestGeneration = generation;
+          const prefetchSignal = prefetchController.signal;
           prefetchRunning = true;
           try {
             if (prefetchMode === "seek") {
-              const requestGeneration = generation;
               const targetEnd = Math.min(randomReader.originalSize, prefetchOffset + prefetchBudget);
               let nextReadOffset = prefetchOffset;
               const pending: Array<{ offset: number; endOffset: number; read: Promise<FetchedMp4Range | null> }> = [];
@@ -510,6 +557,8 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
                   pending.push({ offset, endOffset: offset + byteLength, read: fetchAt(offset, requestGeneration, byteLength) });
                 }
               };
+              await transmuxer.waitForDrain(MAX_TRANSMUX_QUEUE_BYTES, prefetchSignal);
+              if (requestGeneration !== generation || !current(session, controller.signal)) return;
               queueReads();
               while (pending.length && requestGeneration === generation && current(session, controller.signal)) {
                 const next = pending.shift()!;
@@ -525,16 +574,27 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
                 prefetchBudget = Math.max(0, targetEnd - loaded.endOffset);
                 if (loaded.endOffset >= randomReader.originalSize) {
                   reachedEnd = true;
+                  transmuxer.flush();
                   return;
                 }
+                await transmuxer.waitForDrain(MAX_TRANSMUX_QUEUE_BYTES, prefetchSignal);
+                if (requestGeneration !== generation || !current(session, controller.signal)) return;
                 queueReads();
               }
               return;
             }
-            while (prefetchOffset !== null && prefetchBudget > 0 && !reachedEnd && current(session, controller.signal)) {
-              const requestGeneration = generation;
+            while (prefetchOffset !== null && requestGeneration === generation && (!transmuxer.ready || prefetchBudget > 0) && !reachedEnd && current(session, controller.signal)) {
               const offset: number = prefetchOffset;
               prefetchOffset = null;
+              await transmuxer.waitForDrain(MAX_TRANSMUX_QUEUE_BYTES, prefetchSignal);
+              if (requestGeneration !== generation || !current(session, controller.signal)) return;
+              if (!transmuxer.ready) {
+                parserHops += 1;
+                if (parserHops > MAX_MP4_PARSER_HOPS) {
+                  await reportRangeFailure(new Error("Could not locate MP4 metadata in this file."), requestGeneration);
+                  return;
+                }
+              }
               // The player starts from one urgent range. Once that is done,
               // use substantially larger ranges to keep network overhead from
               // consuming the headroom that preloading is meant to create.
@@ -554,18 +614,21 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
                 return;
               }
               if (nextOffset >= randomReader.originalSize) {
+                if (!transmuxer.ready) throw new Error("The MP4 header could not be read.");
                 // Do not end the MediaSource here. A random-access preview
                 // must remain seekable after MP4Box reaches the file end.
                 reachedEnd = true;
+                transmuxer.flush();
                 return;
               }
-              prefetchBudget -= loaded.bytesRead;
+              prefetchBudget = Math.max(0, prefetchBudget - loaded.bytesRead);
               prefetchOffset = nextOffset;
               if (transmuxer.ready) {
                 // Metadata discovery may jump between boxes. Once it has
                 // identified the first media bytes, switch to a linear pool
-                // so range requests can run ahead in parallel.
+                // with a fresh preload budget so tail-moov parsing cannot exhaust it.
                 prefetchMode = "seek";
+                prefetchBudget = mp4PreloadBytes(randomReader.originalSize, nextOffset);
                 return;
               }
               // Yield after each request so playback, controls, and a fresh
@@ -573,38 +636,57 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
               await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
             }
           } catch (error) {
-            await reportRangeFailure(error, generation);
+            await reportRangeFailure(error, requestGeneration);
           } finally {
             prefetchRunning = false;
-            if (prefetchOffset !== null && prefetchBudget > 0 && !reachedEnd && current(session, controller.signal)) void pumpPrefetch();
+            if (prefetchOffset !== null && (!transmuxer.ready || prefetchBudget > 0) && !reachedEnd && current(session, controller.signal)) void pumpPrefetch();
           }
         };
         const beginPrefetch = (nextOffset: number, remainingBudget: number, mode: "parser" | "seek") => {
+          if (!Number.isSafeInteger(nextOffset) || nextOffset < 0 || nextOffset > randomReader.originalSize) {
+            void fail(new Error("MP4Box requested an invalid follow-up media byte range."));
+            return;
+          }
           if (nextOffset >= randomReader.originalSize) {
+            if (!transmuxer.ready) {
+              void fail(new Error("The MP4 header could not be read."));
+              return;
+            }
             reachedEnd = true;
+            transmuxer.flush();
             return;
           }
           prefetchOffset = nextOffset;
           prefetchMode = mode;
+          if (mode === "parser") parserHops = 0;
           prefetchBudget = Math.max(0, remainingBudget);
           void pumpPrefetch();
         };
         requestMp4PrefetchRef.current = () => {
-          if (prefetchRunning || prefetchOffset === null || prefetchBudget > 0 || reachedEnd || !current(session, controller.signal)) return;
+          if (
+            prefetchRunning ||
+            prefetchOffset === null ||
+            prefetchBudget > 0 ||
+            reachedEnd ||
+            !transmuxer.ready ||
+            !current(session, controller.signal)
+          ) {
+            return;
+          }
           const media = mediaElementRef.current;
           if (!media || !Number.isFinite(media.currentTime)) return;
           let bufferedEnd: number | null = null;
           for (let index = 0; index < media.buffered.length; index++) {
             const start = media.buffered.start(index);
             const end = media.buffered.end(index);
-            if (media.currentTime >= start && media.currentTime <= end) {
+            if (media.currentTime + 0.5 >= start && media.currentTime <= end) {
               bufferedEnd = end;
               break;
             }
           }
           const targetAheadSeconds = Number.isFinite(media.duration) && media.duration > 0
-            ? Math.max(2, media.duration * MP4_PRELOAD_RATIO)
-            : 5;
+            ? Math.min(45, Math.max(5, media.duration * MP4_PRELOAD_RATIO))
+            : 10;
           if (bufferedEnd !== null && bufferedEnd - media.currentTime >= targetAheadSeconds) return;
           prefetchBudget = mp4PreloadBytes(randomReader.originalSize, prefetchOffset);
           void pumpPrefetch();
@@ -616,6 +698,8 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
             return;
           }
           generation += 1;
+          prefetchController.abort();
+          prefetchController = new AbortController();
           const seekGeneration = generation;
           requestedOffsets.clear();
           prefetchOffset = null;
@@ -648,15 +732,18 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
             await reportRangeFailure(error, seekGeneration);
           }
         };
-        const initial = await loadAt(0, generation, mp4BootstrapBytes(randomReader.originalSize, 0));
-        if (initial && !startPendingSeek()) {
-          beginPrefetch(initial.parserNextOffset, mp4PreloadBytes(randomReader.originalSize, 0) - initial.bytesRead, "parser");
+        const initial = await loadAt(0, 0, mp4BootstrapBytes(randomReader.originalSize, 0));
+        if (initial && generation === 0 && !startPendingSeek()) {
+          if (transmuxer.ready) {
+            beginPrefetch(initial.parserNextOffset, mp4PreloadBytes(randomReader.originalSize, initial.parserNextOffset), "seek");
+          } else {
+            beginPrefetch(initial.parserNextOffset, 0, "parser");
+          }
         }
         return;
       }
 
-      const hasOpfs = encryptedPreviewDiskCacheEnabled
-        && typeof (navigator.storage as unknown as { getDirectory?: unknown }).getDirectory === "function";
+      const hasOpfs = typeof (navigator.storage as unknown as { getDirectory?: unknown }).getDirectory === "function";
       if (hasOpfs) {
         const candidate = new MediaCache();
         try {
@@ -689,7 +776,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       let transmuxer: Mp4Transmuxer | null = null;
       let usingNative = !useMse;
       let transmuxPlayable = false;
-      const switchToNativeFallback = async () => {
+      const switchToNativeFallback = () => {
         if (!cache) throw new Error("The browser could not decode this media format. Use Download instead.");
         const activeTransmuxer = transmuxer;
         transmuxer = null;
@@ -699,6 +786,9 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         playbackModeRef.current = "native";
         mediaSourceRef.current = null;
         sourceBufferRef.current = null;
+        const url = objectUrlRef.current;
+        objectUrlRef.current = null;
+        if (url) URL.revokeObjectURL(url);
         setPreview((state) => current(session, controller.signal) && state ? { ...state, mediaUrl: null, stage: "buffering" } : state);
       };
       if (!usingNative) {
@@ -719,7 +809,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
             playbackModeRef.current = "transmux";
           } catch {
             if (!current(session, controller.signal)) throw abortedError();
-            await switchToNativeFallback();
+            switchToNativeFallback();
           }
         } else if (mseMime) {
           await waitForSourceOpen(mediaSource, controller.signal, () => {
@@ -737,22 +827,27 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       const decrypted = await decryptPayloadStream(identity, response.body);
       const reader = decrypted.content.getReader();
       if (usingNative) playbackModeRef.current = "native";
+      reportErrorRef.current = (error) => {
+        if (error?.code === MediaError.MEDIA_ERR_ABORTED) return;
+        if (cache && !usingNative && current(session, controller.signal)) {
+          switchToNativeFallback();
+        } else {
+          handleMediaError(error);
+        }
+      };
       const publishNativeSnapshot = async () => {
         if (!current(session, controller.signal)) throw abortedError();
         if (!cache) throw new Error("This file needs native playback, but temporary disk playback is unavailable. Use Download instead.");
-        const snapshot = await cache.snapshot();
-        if (!current(session, controller.signal)) { await cache.releaseSnapshot(snapshot.key).catch(() => undefined); throw abortedError(); }
-        const nextUrl = URL.createObjectURL(new Blob([snapshot.file], { type: mime }));
+        const file = await cache.finishWriting();
+        if (!current(session, controller.signal)) throw abortedError();
+        const nextUrl = URL.createObjectURL(new Blob([file], { type: mime }));
         const previousUrl = objectUrlRef.current;
-        const previousSnapshot = snapshotKeyRef.current;
         playbackModeRef.current = "native";
         mediaSourceRef.current = null;
         sourceBufferRef.current = null;
         objectUrlRef.current = nextUrl;
-        snapshotKeyRef.current = snapshot.key;
         setPreview((state) => current(session, controller.signal) && state ? { ...state, mediaUrl: nextUrl, stage: "playing" } : state);
         if (previousUrl) URL.revokeObjectURL(previousUrl);
-        if (previousSnapshot) await cache.releaseSnapshot(previousSnapshot).catch(() => undefined);
       };
       try {
         while (true) {
@@ -780,13 +875,14 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
               transmuxer?.dispose();
               if (transmuxerRef.current === transmuxer) transmuxerRef.current = null;
               transmuxer = null;
-              await switchToNativeFallback();
+              switchToNativeFallback();
             }
           }
           setPreview((state) => current(session, controller.signal) && state ? { ...state, stage: usingNative ? "buffering" : transmuxer && !transmuxPlayable ? "downloading" : "playing", downloadedBytes: downloadedRef.current } : state);
         }
       } finally {
         reader.releaseLock();
+        if (current(session, controller.signal)) reportErrorRef.current = handleMediaError;
       }
       let publishNativeAtEof = usingNative;
       if (!usingNative) {
@@ -798,7 +894,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
             transmuxer.dispose();
             if (transmuxerRef.current === transmuxer) transmuxerRef.current = null;
             transmuxer = null;
-            await switchToNativeFallback();
+            switchToNativeFallback();
             publishNativeAtEof = true;
           }
         } else {
@@ -816,6 +912,9 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
   }, [cancelTimers, clearMediaCache, current, disposeCurrent, encryptedPreviewDiskCacheEnabled, enqueueAppend, getPassphrase, schedule]);
 
   const setMediaElement = useCallback((element: HTMLMediaElement | null) => { mediaElementRef.current = element; }, []);
+  const reportMediaError = useCallback((media: HTMLMediaElement) => {
+    if (media.error && media.src === objectUrlRef.current) reportErrorRef.current?.(media.error);
+  }, []);
 
   const requestReplay = useCallback(async (time: number) => {
     const session = sessionRef.current;
@@ -870,7 +969,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
           if (!isCurrent()) return;
           const bytes = await cache.read(offset, Math.min(CHUNK, downloadedRef.current - offset));
           if (!isCurrent()) return;
-          await appendBuffer(source, bytes, signal);
+          await appendBuffer(source, bytes, signal, () => mediaElementRef.current?.currentTime ?? 0);
         }
       });
       if (!isCurrent()) return;
@@ -885,16 +984,13 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       if (!isCurrent()) return;
       if (replacedUrl && objectUrlRef.current !== replacedUrl) URL.revokeObjectURL(replacedUrl);
       const url = objectUrlRef.current;
-      const snapshotKey = snapshotKeyRef.current;
       objectUrlRef.current = null;
-      snapshotKeyRef.current = null;
       mediaSourceRef.current = null;
       sourceBufferRef.current = null;
       cancelTimers(session);
       controller.abort();
       if (abortRef.current === controller) abortRef.current = null;
       if (url) URL.revokeObjectURL(url);
-      if (snapshotKey) await cache.releaseSnapshot(snapshotKey).catch(() => undefined);
       await cache.delete().catch(() => undefined);
       cache.terminate();
       if (cacheRef.current === cache) cacheRef.current = null;
@@ -903,7 +999,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
   }, [cancelTimers, current, enqueueSourceOperation, schedule]);
 
   const closePreview = useCallback(async () => { await clearMediaCache(); }, [clearMediaCache]);
-  return <PreviewContext.Provider value={{ preview, openPreview, closePreview, updateBufferedRanges, requestReplay, setMediaElement, clearMediaCache, encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled }}>
+  return <PreviewContext.Provider value={{ preview, openPreview, closePreview, updateBufferedRanges, requestReplay, setMediaElement, reportMediaError, clearMediaCache, encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled }}>
     {children}
     <MediaPreviewModal />
   </PreviewContext.Provider>;

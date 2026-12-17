@@ -12,7 +12,7 @@ function appendRange(ranges: CachedRange[], next: CachedRange) {
   for (const range of ranges) {
     if (range.end + 1 < next.start) {
       merged.push(range);
-    } else if (next.end < range.start) {
+    } else if (next.end + 1 < range.start) {
       merged.push(next);
       next = range;
     } else {

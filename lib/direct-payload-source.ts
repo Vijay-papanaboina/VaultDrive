@@ -7,6 +7,9 @@ const MAX_RANGE_BYTES = 4 * 1024 * 1024;
 const MAX_RESOURCE_KEY_LENGTH = 2048;
 const SESSION_RENEWAL_WINDOW_MS = 30_000;
 const AUTH_RETRY_STATUSES = new Set([401, 403, 404, 410]);
+const TRANSIENT_RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const MAX_TRANSIENT_RETRIES = 2;
+const TRANSIENT_RETRY_DELAYS_MS = [250, 750] as const;
 
 export interface DirectPayloadRange {
   start: number;
@@ -230,6 +233,35 @@ function validateReadableContentRange(
   }
 }
 
+function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<void>((resolve, reject) => {
+    const finish = () => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const timer = setTimeout(finish, milliseconds);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+}
+
+function transientRetryDelayMs(attemptIndex: number, response?: Response): number {
+  const base = TRANSIENT_RETRY_DELAYS_MS[Math.min(attemptIndex, TRANSIENT_RETRY_DELAYS_MS.length - 1)];
+  const retryAfter = response?.headers.get("Retry-After");
+  if (retryAfter) {
+    const value = retryAfter.trim();
+    const parsedMs = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+    if (Number.isFinite(parsedMs)) return Math.min(Math.max(0, parsedMs), 5_000);
+  }
+  return base;
+}
+
 function abortAwareSignal(lifetimeSignal: AbortSignal, callerSignal?: AbortSignal): AbortSignal {
   return callerSignal ? AbortSignal.any([lifetimeSignal, callerSignal]) : lifetimeSignal;
 }
@@ -419,15 +451,51 @@ export function createDirectPayloadSource(
     assertOpen();
     if (callerSignal?.aborted) throw abortError();
 
-    let currentSession = await getSession(callerSignal);
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const retrySignal = abortAwareSignal(lifetimeSignal, callerSignal);
+    let currentSession: DirectPayloadSession | null = null;
+    let staleSession: DirectPayloadSession | null = null;
+    let transientRetries = 0;
+
+    while (true) {
+      assertOpen();
       if (callerSignal?.aborted) throw abortError();
-      let response = await performFetch(currentSession, range, callerSignal);
+
+      let response: Response;
+      try {
+        if (!currentSession) {
+          currentSession = staleSession
+            ? await refreshAfterAuthorizationFailure(staleSession, callerSignal)
+            : await getSession(callerSignal);
+        }
+        response = await performFetch(currentSession, range, callerSignal);
+      } catch (error) {
+        if (error instanceof PayloadTransportError && transientRetries < MAX_TRANSIENT_RETRIES) {
+          const delayMs = transientRetryDelayMs(transientRetries);
+          transientRetries += 1;
+          await abortableDelay(delayMs, retrySignal);
+          continue;
+        }
+        throw error;
+      }
+
       if (AUTH_RETRY_STATUSES.has(response.status)) {
         await discardBody(response);
-        if (attempt > 0) throw googleResponseError(response.status);
-        currentSession = await refreshAfterAuthorizationFailure(currentSession, callerSignal);
+        if (staleSession) throw googleResponseError(response.status);
+        staleSession = currentSession;
+        currentSession = null;
         continue;
+      }
+
+      if (TRANSIENT_RETRY_STATUSES.has(response.status)) {
+        const status = response.status;
+        const delayMs = transientRetryDelayMs(transientRetries, response);
+        await discardBody(response);
+        if (transientRetries < MAX_TRANSIENT_RETRIES) {
+          transientRetries += 1;
+          await abortableDelay(delayMs, retrySignal);
+          continue;
+        }
+        throw googleResponseError(status);
       }
 
       if (range) {
@@ -480,8 +548,6 @@ export function createDirectPayloadSource(
       }
       return response;
     }
-
-    throw new Error("Direct Drive authorization failed. Reconnect your Google account and try again.");
   };
 
   if (parentSignal?.aborted) close();
