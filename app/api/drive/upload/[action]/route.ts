@@ -41,6 +41,18 @@ function isCrossOrigin(request: NextRequest): boolean {
   return request.headers.get("sec-fetch-site")?.toLowerCase() === "cross-site";
 }
 
+function requestOrigin(request: NextRequest): string {
+  const origin = request.headers.get("origin");
+  if (origin) {
+    try {
+      return new URL(origin).origin;
+    } catch {
+      // Ignore malformed origin header and fall back to request URL origin.
+    }
+  }
+  return new URL(request.url).origin;
+}
+
 async function readJsonObject(request: NextRequest): Promise<Record<string, unknown>> {
   const contentType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
   if (contentType !== "application/json") {
@@ -109,7 +121,8 @@ export async function POST(request: NextRequest, context: { params: Promise<{ ac
         token,
         data.folderId,
         data.encryptedMetaSize,
-        typeof data.opaqueId === "string" ? data.opaqueId : undefined
+        typeof data.opaqueId === "string" ? data.opaqueId : undefined,
+        requestOrigin(request)
       ));
     }
     if (action === "meta-complete") {
@@ -121,7 +134,12 @@ export async function POST(request: NextRequest, context: { params: Promise<{ ac
       if (typeof data.metaFileId !== "string" || typeof encryptedSize !== "number" || !Number.isSafeInteger(encryptedSize) || encryptedSize <= 0) {
         return textResponse("metaFileId and encryptedSize are required", 400);
       }
-      return jsonResponse(await createPayloadUploadSession(token, data.metaFileId, encryptedSize));
+      return jsonResponse(await createPayloadUploadSession(
+        token,
+        data.metaFileId,
+        encryptedSize,
+        requestOrigin(request)
+      ));
     }
     if (action === "complete") {
       if (typeof data.metaFileId !== "string" || typeof data.payloadFileId !== "string") {

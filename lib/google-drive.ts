@@ -355,7 +355,8 @@ export async function createMetaUploadSession(
   accessToken: string,
   folderId: string,
   encryptedMetaSize: number,
-  requestedOpaqueId?: string
+  requestedOpaqueId?: string,
+  origin?: string
 ): Promise<CreatedUploadMetaSession> {
   if (!Number.isSafeInteger(encryptedMetaSize) || encryptedMetaSize <= 0 || encryptedMetaSize > MAX_META_BYTES) {
     throw new DriveApiError("Encrypted metadata size is invalid", encryptedMetaSize > MAX_META_BYTES ? 413 : 400);
@@ -390,6 +391,7 @@ export async function createMetaUploadSession(
         method: "PATCH",
         headers: {
           ...authHeaders(accessToken),
+          ...(origin ? { Origin: origin } : {}),
           "X-Upload-Content-Type": "application/octet-stream",
           "X-Upload-Content-Length": String(encryptedMetaSize),
           "Content-Length": "0",
@@ -497,23 +499,25 @@ async function deleteClaimedMeta(
 export async function createPayloadUploadSession(
   accessToken: string,
   metaFileId: string,
-  encryptedSize: number
+  encryptedSize: number,
+  origin?: string
 ): Promise<PayloadUploadSession> {
   let creations = activePayloadSessionCreations.get(metaFileId);
   if (!creations) {
     creations = new Map();
     activePayloadSessionCreations.set(metaFileId, creations);
   }
-  const existing = creations.get(accessToken);
+  const creationKey = `${accessToken}\0${origin ?? ""}`;
+  const existing = creations.get(creationKey);
   if (existing) return existing;
 
-  const creation = createPayloadUploadSessionLocked(accessToken, metaFileId, encryptedSize);
-  creations.set(accessToken, creation);
+  const creation = createPayloadUploadSessionLocked(accessToken, metaFileId, encryptedSize, origin);
+  creations.set(creationKey, creation);
   try {
     return await creation;
   } finally {
-    if (activePayloadSessionCreations.get(metaFileId) === creations && creations.get(accessToken) === creation) {
-      creations.delete(accessToken);
+    if (activePayloadSessionCreations.get(metaFileId) === creations && creations.get(creationKey) === creation) {
+      creations.delete(creationKey);
       if (creations.size === 0) activePayloadSessionCreations.delete(metaFileId);
     }
   }
@@ -522,7 +526,8 @@ export async function createPayloadUploadSession(
 async function createPayloadUploadSessionLocked(
   accessToken: string,
   metaFileId: string,
-  encryptedSize: number
+  encryptedSize: number,
+  origin?: string
 ): Promise<PayloadUploadSession> {
   const { meta } = await getUploadMeta(accessToken, metaFileId);
   if (
@@ -582,6 +587,7 @@ async function createPayloadUploadSessionLocked(
       method: "PATCH",
       headers: {
         ...authHeaders(accessToken),
+        ...(origin ? { Origin: origin } : {}),
         "X-Upload-Content-Type": "application/octet-stream",
         "X-Upload-Content-Length": String(encryptedSize),
         "Content-Length": "0",
