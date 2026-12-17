@@ -49,7 +49,7 @@ The UI is broken down into specific interactive client components ensuring optim
    - Global navigation header.
    - Contains the global search trigger, breadcrumb navigation, and user session menu.
    - Includes a "Re-enter Key" button allowing users to update their memory passphrase seamlessly.
-   - When files are selected, offers both `files.txt` export and direct original-file downloads.
+   - When files are selected, offers original downloads, `files.txt` export, and confirmed bulk Drive Trash.
 
 3. `DriveFileBrowser`:
    - Shared browser shell used by both the normal folder page and recursive search page.

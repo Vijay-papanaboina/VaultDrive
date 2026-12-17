@@ -38,6 +38,7 @@ const VAULTDRIVE_CREATING_PAYLOAD = "creating-payload";
 const VAULTDRIVE_PENDING = "pending";
 const VAULTDRIVE_COMPLETED = "completed";
 const MAX_META_BYTES = 25 * 1024 * 1024;
+const DRIVE_FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
 const activePayloadSessionCreations = new Map<string, Map<string, Promise<PayloadUploadSession>>>();
 
 async function driveGet(
@@ -1016,20 +1017,90 @@ export async function trashVaultFilePair(
   return { metaFileId: meta.id, payloadFileId: payload.id };
 }
 
+interface PayloadPairDriveFile {
+  id: string;
+  name: string;
+  parents?: string[];
+  size?: string;
+  resourceKey?: string;
+  appProperties?: Record<string, string>;
+  trashed?: boolean;
+  mimeType?: string;
+}
+
+function hasOwnProperty(record: Record<string, unknown>, property: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, property);
+}
+
+function validateUploadBindings(meta: PayloadPairDriveFile, payload: PayloadPairDriveFile): void {
+  const metaProperties = meta.appProperties ?? {};
+  const payloadProperties = payload.appProperties ?? {};
+  const metaHasPayloadId = hasOwnProperty(metaProperties, VAULTDRIVE_PAYLOAD_ID_PROPERTY);
+  const payloadHasMetaId = hasOwnProperty(payloadProperties, VAULTDRIVE_META_ID_PROPERTY);
+  const invalidDirection =
+    hasOwnProperty(metaProperties, VAULTDRIVE_META_ID_PROPERTY) ||
+    hasOwnProperty(payloadProperties, VAULTDRIVE_PAYLOAD_ID_PROPERTY);
+  const metaHasState = hasOwnProperty(metaProperties, VAULTDRIVE_UPLOAD_STATE_PROPERTY);
+  const payloadHasState = hasOwnProperty(payloadProperties, VAULTDRIVE_UPLOAD_STATE_PROPERTY);
+  const bindingRequired = metaHasPayloadId || payloadHasMetaId || invalidDirection || metaHasState || payloadHasState;
+  if (!bindingRequired) return;
+
+  const boundPayloadId = metaProperties[VAULTDRIVE_PAYLOAD_ID_PROPERTY];
+  const boundMetaId = payloadProperties[VAULTDRIVE_META_ID_PROPERTY];
+  if (
+    invalidDirection ||
+    !metaHasPayloadId ||
+    !payloadHasMetaId ||
+    typeof boundPayloadId !== "string" ||
+    !DRIVE_FILE_ID_PATTERN.test(boundPayloadId) ||
+    boundPayloadId !== payload.id ||
+    typeof boundMetaId !== "string" ||
+    !DRIVE_FILE_ID_PATTERN.test(boundMetaId) ||
+    boundMetaId !== meta.id
+  ) {
+    throw new DriveApiError("The metadata and payload upload bindings do not match", 409);
+  }
+
+  const metaState = metaProperties[VAULTDRIVE_UPLOAD_STATE_PROPERTY];
+  const payloadState = payloadProperties[VAULTDRIVE_UPLOAD_STATE_PROPERTY];
+  if (metaHasState || payloadHasState) {
+    if (!metaHasState || !payloadHasState) {
+      throw new DriveApiError("The metadata and payload upload states do not match", 409);
+    }
+    const isPendingComplete = metaState === VAULTDRIVE_PENDING && payloadState === VAULTDRIVE_COMPLETED;
+    const isBothComplete = metaState === VAULTDRIVE_COMPLETED && payloadState === VAULTDRIVE_COMPLETED;
+    const expectedPayloadSize = payloadProperties[VAULTDRIVE_EXPECTED_PAYLOAD_SIZE_PROPERTY];
+    const isReadyPendingPair = metaState === VAULTDRIVE_PENDING && payloadState === VAULTDRIVE_PENDING &&
+      typeof expectedPayloadSize === "string" && /^\d+$/.test(expectedPayloadSize) && payload.size === expectedPayloadSize &&
+      payload.name === meta.name.replace(/\.meta$/i, "");
+    if (!isPendingComplete && !isBothComplete && !isReadyPendingPair) {
+      throw new DriveApiError("The metadata and payload upload states do not match", 409);
+    }
+  }
+}
+
 async function resolvePayloadFile(
   accessToken: string,
   metaFileId: string,
   signal?: AbortSignal
-): Promise<{ id: string; name: string; size?: string; resourceKey?: string }> {
+): Promise<PayloadPairDriveFile> {
   const metaRes = await driveGet(
     accessToken,
     `/files/${encodeURIComponent(metaFileId)}`,
-    { fields: "id,name,parents,appProperties" },
+    { fields: "id,name,parents,appProperties,trashed,mimeType" },
     {},
     signal
   );
-  const metaFile: { id: string; name: string; parents?: string[]; appProperties?: Record<string, string> } =
-    await metaRes.json();
+  const metaFile = await metaRes.json() as PayloadPairDriveFile;
+
+  if (!DRIVE_FILE_ID_PATTERN.test(metaFileId) || metaFile.id !== metaFileId) {
+    throw new DriveApiError("Drive returned an invalid metadata file ID", 502);
+  }
+  if (metaFile.trashed === true) throw new DriveApiError("Drive metadata file was not found", 404);
+  if (metaFile.trashed !== false) throw new DriveApiError("Drive returned invalid metadata file state", 502);
+  if (metaFile.mimeType === DRIVE_FOLDER_MIME_TYPE) {
+    throw new DriveApiError("Folders cannot be downloaded as file pairs", 400);
+  }
 
   if (!/\.meta$/i.test(metaFile.name)) {
     throw new Error("The requested file is not a metadata file");
@@ -1042,22 +1113,25 @@ async function resolvePayloadFile(
 
   const payloadName = metaFile.name.replace(/\.meta$/i, "");
   const q = `'${escapeDriveQueryValue(parentId)}' in parents and name = '${escapeDriveQueryValue(payloadName)}' and trashed = false`;
-  const payloads = await listAll(accessToken, q, "id,name,size,resourceKey,appProperties", signal) as Array<{
-    id: string;
-    name: string;
-    size?: string;
-    resourceKey?: string;
-    appProperties?: Record<string, string>;
-  }>;
+  const payloads = await listAll(accessToken, q, "id,name,parents,size,resourceKey,appProperties,trashed,mimeType", signal) as PayloadPairDriveFile[];
 
   if (payloads.length === 0) {
-    throw new Error(`No payload found beside ${metaFile.name}`);
+    throw new DriveApiError("The paired payload was not found", 404);
   }
   if (payloads.length > 1) {
-    throw new Error(`Multiple payloads found beside ${metaFile.name}`);
+    throw new DriveApiError("Multiple payloads found beside the metadata file", 409);
   }
 
   const payload = payloads[0];
+  if (payload.name !== payloadName || !payload.parents?.includes(parentId)) {
+    throw new DriveApiError("The metadata and payload are not exact siblings", 409);
+  }
+  if (payload.trashed === true) throw new DriveApiError("The paired payload was not found", 404);
+  if (payload.trashed !== false) throw new DriveApiError("Drive returned invalid payload state", 502);
+  if (payload.mimeType === DRIVE_FOLDER_MIME_TYPE) {
+    throw new DriveApiError("Folders cannot be downloaded as file pairs", 400);
+  }
+
   const expectedSize = payload.appProperties?.[VAULTDRIVE_EXPECTED_PAYLOAD_SIZE_PROPERTY];
   if (expectedSize !== undefined) {
     const hasExpectedSize = /^\d+$/.test(expectedSize) && payload.size === expectedSize;
@@ -1065,10 +1139,11 @@ async function resolvePayloadFile(
       payload.appProperties?.[VAULTDRIVE_META_ID_PROPERTY] === metaFileId &&
       metaFile.appProperties?.[VAULTDRIVE_PAYLOAD_ID_PROPERTY] === payload.id;
     if (!hasExpectedSize || !hasBinding) {
-      throw new Error("Encrypted payload is still uploading");
+      throw new DriveApiError("Encrypted payload upload is incomplete or invalid", 409);
     }
   }
 
+  validateUploadBindings(metaFile, payload);
   return payload;
 }
 

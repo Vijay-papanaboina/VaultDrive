@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { signOut, useSession } from "@/lib/auth-client";
 import { useCrypto } from "@/hooks/use-crypto";
@@ -138,12 +138,13 @@ export function UserMenu() {
   const { data: session } = useSession();
   const { getPassphrase } = useCrypto();
   const { encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled } = useMediaPreview();
+  const mounted = useSyncExternalStore(() => () => {}, () => true, () => false);
   const [isKeysOpen, setIsKeysOpen] = useState(false);
   const [isDownloadSettingsOpen, setIsDownloadSettingsOpen] = useState(false);
   const user = session?.user;
   const identity = getPassphrase();
 
-  if (!user) return null;
+  if (!mounted || !user) return null;
 
   const initials = user.name
     ? user.name.split(" ").map((n) => n[0]).join("").toUpperCase().slice(0, 2)

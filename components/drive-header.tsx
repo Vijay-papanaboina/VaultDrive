@@ -3,6 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { Shield, Lock, CheckSquare, Download, Clipboard, Check, Trash2, Search, KeyRound, Files, List, Loader2, AlertCircle, Upload, RotateCcw, Pause, Play, Clock3 } from "lucide-react";
+import { useFileDelete } from "@/components/file-delete-provider";
 import { UserMenu } from "@/components/user-menu";
 import { useSelection } from "@/components/selection-provider";
 import { useCrypto } from "@/hooks/use-crypto";
@@ -30,6 +31,7 @@ function formatDownloadBytes(bytes: number): string {
 }
 
 export function DriveHeader() {
+  const { requestDeleteMany } = useFileDelete();
   const {
     isSelectionMode,
     toggleSelectionMode,
@@ -167,7 +169,7 @@ export function DriveHeader() {
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-white/8 bg-background/80 backdrop-blur-xl">
-        <div className="mx-auto flex h-14 max-w-7xl items-center gap-4 px-4 sm:px-6">
+        <div className="mx-auto flex min-h-14 max-w-7xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 sm:px-6">
           {/* Logo / brand */}
           <Link href="/drive" className="cursor-pointer flex items-center gap-2 font-semibold text-foreground">
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-600/20 border border-violet-500/30">
@@ -176,9 +178,9 @@ export function DriveHeader() {
             <span>VaultDrive</span>
           </Link>
 
-          <div className="flex flex-1 items-center justify-end gap-3">
+          <div className="flex flex-1 flex-wrap items-center justify-end gap-3">
             {/* Global Selection Mode controls */}
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {hasPassphrase && (
                 <button
                   onClick={() => setIsGateOpen(true)}
@@ -217,9 +219,18 @@ export function DriveHeader() {
                   </button>
 
                   <button
+                    type="button"
+                    onClick={() => requestDeleteMany(selectedFiles.map(({ driveFile, displayName }) => ({ driveFile, displayName })))}
+                    className="flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Trash selected</span>
+                  </button>
+
+                  <button
                     onClick={clearSelection}
                     className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-red-500/10 hover:text-red-400 transition-all cursor-pointer"
-                    title="Clear all selections"
+                    title="Clear all selections without deleting files"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>Clear All</span>

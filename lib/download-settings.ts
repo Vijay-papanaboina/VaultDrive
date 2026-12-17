@@ -32,3 +32,15 @@ export function parseDownloadSettings(value: unknown): DownloadSettings {
       : DEFAULT_DOWNLOAD_SETTINGS.requestsPerDownload,
   };
 }
+
+export function readDownloadSettings(): DownloadSettings {
+  if (typeof window === "undefined") return { ...DEFAULT_DOWNLOAD_SETTINGS };
+  try {
+    const stored = window.localStorage.getItem(DOWNLOAD_SETTINGS_STORAGE_KEY);
+    return stored === null
+      ? { ...DEFAULT_DOWNLOAD_SETTINGS }
+      : parseDownloadSettings(JSON.parse(stored));
+  } catch {
+    return { ...DEFAULT_DOWNLOAD_SETTINGS };
+  }
+}
