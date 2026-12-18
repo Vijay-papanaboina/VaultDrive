@@ -36,7 +36,7 @@ Audio and video cards also expose **Preview**. MP4 previews fetch encrypted rang
 
 ## Editing metadata
 
-Open a decrypted card and choose **Edit** to change the fields stored in `details.json` (`name`, `description`, `date`, and `extra`) or replace/remove its thumbnail. The browser rebuilds and age-encrypts the metadata ZIP, then sends the ciphertext to `PUT /api/drive/meta/{fileId}`. Only the existing `.meta` file content is replaced; the paired encrypted original payload, Drive filename, parent folder, and other Drive metadata are not changed.
+Open a decrypted card and choose **Edit** to change the fields stored in `details.json` (`name`, `description`, `date`, and `extra`) or replace/remove its thumbnail. The browser rebuilds and age-encrypts the metadata ZIP, then sends the ciphertext to `PUT /api/sources/{sourceId}/meta/{fileId}`. Only the existing `.meta` file content is replaced; the paired encrypted original payload, Drive filename, parent folder, and other Drive metadata are not changed.
 
 The web OAuth configuration uses Drive write access so the authenticated server proxy can update existing vault sidecars. Users with an older read-only session must sign in again to grant the new permission.
 

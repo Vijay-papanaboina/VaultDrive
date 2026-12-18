@@ -1,0 +1,17 @@
+import type { BreadcrumbItem, DriveFolder, DriveMetaFile } from "@/types";
+import type { DirectPayloadSession } from "@/lib/direct-payload-source";
+
+export interface StorageConnector {
+  listFolders(folderId: string, signal: AbortSignal): Promise<DriveFolder[]>;
+  listMetadata(folderId: string, signal: AbortSignal): Promise<DriveMetaFile[]>;
+  breadcrumbs(folderId: string, signal: AbortSignal): Promise<BreadcrumbItem[]>;
+  readMetadata(entryId: string, signal: AbortSignal): Promise<Response>;
+  updateMetadata(entryId: string, content: Uint8Array, expectedModifiedTime?: string): Promise<DriveMetaFile>;
+  trash(entryId: string, expected: { expectedMetaName: string; expectedModifiedTime: string }): Promise<{ metaFileId: string; payloadFileId: string }>;
+  openRead(entryId: string, signal: AbortSignal): Promise<DirectPayloadSession>;
+  beginMetadataUpload(folderId: string, size: number, origin: string, opaqueId?: string): Promise<{ metaFile: { id: string }; opaqueId: string; sessionUrl: string }>;
+  completeMetadataUpload(entryId: string): Promise<{ id: string }>;
+  beginPayloadUpload(entryId: string, size: number, origin: string): Promise<{ payloadFileId: string; sessionUrl: string; finalizationRequired?: boolean }>;
+  completeUpload(entryId: string, payloadId: string): Promise<DriveMetaFile>;
+  abortUpload(entryId: string, payloadId?: string): Promise<void>;
+}

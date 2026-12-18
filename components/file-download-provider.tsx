@@ -2,8 +2,10 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useCrypto } from "@/hooks/use-crypto";
+import { useStorageSource } from "@/hooks/use-storage-source";
 import { openRandomAccessAgeReader, type RandomAccessAgeReader } from "@/lib/random-access-age-reader";
 import { PayloadTransportError } from "@/lib/direct-payload-source";
+import { openStorageRead } from "@/lib/storage-read";
 import {
   DEFAULT_DOWNLOAD_SETTINGS,
   DOWNLOAD_SETTINGS_STORAGE_KEY,
@@ -94,7 +96,7 @@ interface FileDestination {
 }
 
 interface DownloadJob {
-  target: FileDownloadTarget;
+  target: FileDownloadTarget & { sourceId: string };
   destination?: FileDestination;
   identity: string | null;
   generation: number;
@@ -206,6 +208,7 @@ function makeJob(
   identity: string | null,
   destination: FileDestination | undefined,
   generation: number,
+  sourceId: string,
 ): DownloadJob {
   let resolveCompletion!: () => void;
   let rejectCompletion!: (error: Error) => void;
@@ -215,7 +218,7 @@ function makeJob(
   });
   void completion.catch(() => undefined);
   return {
-    target,
+    target: { ...target, sourceId },
     destination,
     identity,
     generation,
@@ -246,6 +249,7 @@ function clearChunks(job: DownloadJob) {
 
 export function FileDownloadProvider({ children }: { children: React.ReactNode }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
+  const { sourceId } = useStorageSource();
   const [downloadItems, setDownloadItems] = useState<Record<string, DownloadItem>>({});
   const [batch, setBatch] = useState<BatchDownloadState | null>(null);
   const [downloadSettings, setDownloadSettingsState] = useState<DownloadSettings>(DEFAULT_DOWNLOAD_SETTINGS);
@@ -414,7 +418,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
     if (pending) return pending;
     if (!failedJob.failed || !failedJob.canContinue || failedJob.terminal || failedJob.cleanupTask) return failedJob;
 
-    const next = makeJob(failedJob.target, failedJob.identity, failedJob.destination, failedJob.generation);
+    const next = makeJob(failedJob.target, failedJob.identity, failedJob.destination, failedJob.generation, failedJob.target.sourceId);
     next.startedAt = failedJob.startedAt;
     pendingSingleRef.current.set(id, next);
 
@@ -510,9 +514,9 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
           if (!job.identity) throw new Error("Download identity is unavailable. Retry the download.");
           const reader = await openRandomAccessAgeReader({
             identity: job.identity,
-            metaFileId: job.target.metaFileId,
             signal: job.lifetime.signal,
             requestSignal: run.signal,
+            source: openStorageRead(job.target.sourceId, job.target.metaFileId, { signal: job.lifetime.signal }),
           });
           if (sensitiveGenerationRef.current !== generation || job.lifetime.signal.aborted) {
             reader.close();
@@ -733,7 +737,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
       if (!identity) return Promise.reject(new Error("Enter your decryption passphrase first"));
 
       const generation = sensitiveGenerationRef.current;
-      const job = makeJob(target, identity, undefined, generation);
+      const job = makeJob(target, identity, undefined, generation, sourceId);
       pendingSingleRef.current.set(target.metaFileId, job);
       let destinationRequest: Promise<FileDestination | undefined>;
       try {
@@ -768,7 +772,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
       });
       return job.completion;
     },
-    [enqueueJob, getPassphrase, reserveContinuation, settleJob]
+    [enqueueJob, getPassphrase, reserveContinuation, settleJob, sourceId]
   );
 
   const downloadSelected = useCallback(
@@ -805,7 +809,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
           const identity = getPassphrase();
           if (!identity) throw new Error("Enter your decryption passphrase first");
           for (const target of missing) {
-            const job = makeJob(target, identity, undefined, generation);
+            const job = makeJob(target, identity, undefined, generation, sourceId);
             prepared.push(job);
             jobsById.set(target.metaFileId, job);
             pendingSingleRef.current.set(target.metaFileId, job);
@@ -874,7 +878,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
         }
       }
     },
-    [getPassphrase, reserveContinuation, setJobItem, settleJob]
+    [getPassphrase, reserveContinuation, setJobItem, settleJob, sourceId]
   );
 
   const pauseDownload = useCallback((metaFileId: string) => {
@@ -962,7 +966,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
     if (!identity) return Promise.reject(new Error("Enter your decryption passphrase first"));
 
     const generation = sensitiveGenerationRef.current;
-    const replacement = makeJob(target, identity, undefined, generation);
+    const replacement = makeJob(target, identity, undefined, generation, sourceId);
     pendingSingleRef.current.set(id, replacement);
     let destinationRequest: Promise<FileDestination | undefined>;
     try {
@@ -999,7 +1003,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
     };
     void launch();
     return replacement.completion;
-  }, [discardRetainedJob, enqueueJob, getPassphrase, settleJob]);
+  }, [discardRetainedJob, enqueueJob, getPassphrase, settleJob, sourceId]);
 
   const clearDownloadHistory = useCallback(async (): Promise<void> => {
     const generation = sensitiveGenerationRef.current;

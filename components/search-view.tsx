@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRecursiveMetaFiles } from "@/hooks/use-recursive-meta-files";
 import { useCrypto } from "@/hooks/use-crypto";
+import { useStorageSource } from "@/hooks/use-storage-source";
 import { BreadcrumbNav } from "@/components/breadcrumb-nav";
 import { Badge } from "@/components/ui/badge";
 import { DecryptionErrorDialog } from "@/components/decryption-error-dialog";
@@ -18,6 +19,7 @@ interface SearchViewProps {
 }
 
 export function SearchView({ folderId }: SearchViewProps) {
+  const { sourceId } = useStorageSource();
   const {
     clearPassphrase,
     dismissedPassphraseError,
@@ -30,7 +32,7 @@ export function SearchView({ folderId }: SearchViewProps) {
     error: pathError,
   } = useQuery<BreadcrumbItem[]>({
     queryKey: ["breadcrumbs", folderId],
-    queryFn: () => fetchBreadcrumbs(folderId),
+    queryFn: ({ signal }) => fetchBreadcrumbs(sourceId, folderId, signal),
     enabled: !!folderId,
   });
 

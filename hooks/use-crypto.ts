@@ -9,9 +9,7 @@ import React, {
   ReactNode,
 } from "react";
 import { deriveAgeIdentity } from "@/lib/crypto";
-import { useQueryClient } from "@tanstack/react-query";
 import { useSession } from "@/lib/auth-client";
-import type { ProgressiveMetaFile } from "@/types";
 
 interface CryptoContextValue {
   hasPassphrase: boolean;
@@ -45,19 +43,6 @@ export function CryptoProvider({ children }: { children: ReactNode }) {
   const [isGateOpen, setIsGateOpen] = useState(false);
   const cleanupRef = useRef(new Set<() => void | Promise<void>>());
 
-  const queryClient = useQueryClient();
-
-  function clearDecryptedFileCache() {
-    for (const [, files] of queryClient.getQueriesData<ProgressiveMetaFile[]>({
-      queryKey: ["decrypted-folder"],
-    })) {
-      files?.forEach((file) => {
-        if (file.thumbnailUrl) URL.revokeObjectURL(file.thumbnailUrl);
-      });
-    }
-    queryClient.removeQueries({ queryKey: ["decrypted-folder"] });
-  }
-
   async function runSensitiveCleanups() {
     await Promise.allSettled(Array.from(cleanupRef.current, (cleanup) => cleanup()));
   }
@@ -87,7 +72,6 @@ export function CryptoProvider({ children }: { children: ReactNode }) {
     setPassphraseError(null);
     setDismissedPassphraseError(false);
     setIsGateOpen(false);
-    clearDecryptedFileCache();
   }
 
   const cancelPassphraseOperation = useCallback(() => {
@@ -101,7 +85,6 @@ export function CryptoProvider({ children }: { children: ReactNode }) {
     setHasPassphrase(false);
     setKeyVersion((version) => version + 1);
     setIsGateOpen(false);
-    clearDecryptedFileCache();
     if (typeof errorMsg === "string") {
       setPassphraseError(errorMsg);
     } else {

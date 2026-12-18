@@ -12,5 +12,5 @@ export default async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/drive/:path*"],
+  matcher: ["/drive/:path*", "/sources/:path*"],
 };

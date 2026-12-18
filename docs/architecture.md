@@ -5,25 +5,25 @@ The Encrypted GDrive project acts as a secure, zero-knowledge overlay on top of 
 ## High-Level Architecture
 
 1. **Frontend (Client-Side)**: React 19 application running in the browser. It handles state management, local/recursive/global search, and executes cryptographic operations (`age-encryption` and `fflate`) in memory.
-2. **Backend (Auth and Control Layer)**: Next.js API Routes use Better Auth with PostgreSQL through a standard `pg` pool. Google refresh and write credentials stay server-side. For each payload source, the backend requests an exact `drive.readonly` token from the existing refresh grant and returns that short-lived token with a validated download session. The browser keeps it only in the source's memory closure. Better Auth HTTP access-token and refresh-token paths are disabled; server-side auth APIs remain available.
+2. **Backend (Auth and Control Layer)**: Next.js API Routes use Better Auth with PostgreSQL through a standard `pg` pool. Google sign-in authenticates the user, and a manual Drive connection stores its refresh grant separately with server-side encryption. For each payload source, the backend requests an exact `drive.readonly` token from the storage connection and returns that short-lived token with a validated download session. The browser keeps it only in the source's memory closure. Better Auth HTTP access-token and refresh-token paths are disabled; server-side auth APIs remain available.
 3. **Storage Layer (Google Drive API)**: Google Drive stores opaque folders, numbered age-encrypted payloads, and `.meta` files (age-encrypted metadata zip archives). A payload is paired with a `.meta` file by sharing its folder and using the `.meta` filename without the final suffix.
 
 ## Shared Client Architecture
 
 The current frontend separates page-specific data discovery from shared file-browsing and decryption behavior:
 
-1. **Fetch Helpers**: `lib/drive-client.ts` centralizes client-side calls for breadcrumbs, subfolders, and `.meta` file lists.
+1. **Fetch Helpers**: `lib/drive-client.ts` centralizes source-scoped calls for breadcrumbs, subfolders, and `.meta` files. Each open source owns its query cache, and removing decrypted entries releases their thumbnail URLs.
 2. **View Shell**: `components/drive-file-browser.tsx` owns the shared file toolbar, inline search, sorting, refresh button, empty states, and `MetaGrid` rendering.
 3. **Prompt Handling**: `components/decryption-error-dialog.tsx` and `hooks/use-decryption-error-prompt.ts` own the wrong-passphrase / stop / re-enter flow for both normal and recursive pages.
 4. **Decryption Helpers**: `lib/meta-decryption.ts` centralizes the shared worker/decrypt/update helpers used by `useMetaFiles` and `useRecursiveMetaFiles`.
 5. **Download Pipeline**: Individual and selected-file downloads share configurable limits, defaulting to three active files and four ordered bounded range requests per file. Both limits can be set from one to six. `components/file-download-provider.tsx` uses the random-access age reader to fetch authenticated encrypted records directly from Google Drive, validate the CLI-compatible filename header, and write bounded plaintext chunks to disk when the browser supports the File System Access API. Pausing aborts the current requests and frees its queue slot after pending reads and disk writes settle. Resuming continues from the committed plaintext offset, retaining the destination and progress until completion or session cleanup. Browsers without direct file access retain decrypted chunks in memory for the final Blob download.
-6. **Metadata Edit Pipeline**: `MetaDetailModal` edits the in-memory `details.json` object and thumbnail bytes, `lib/crypto.ts` creates a new ZIP and age ciphertext in the browser, and `PUT /api/drive/meta/[fileId]` replaces only the existing `.meta` file content through the authenticated Drive API.
+6. **Metadata Edit Pipeline**: `MetaDetailModal` edits the in-memory `details.json` object and thumbnail bytes, `lib/crypto.ts` creates a new ZIP and age ciphertext in the browser, and `PUT /api/sources/{sourceId}/meta/[fileId]` replaces only the existing `.meta` file content through the authenticated Drive API.
 7. **Upload Pipeline**: `UploadModal` asks the server to allocate an empty opaque `.meta` file and a Drive resumable session. The browser uploads encrypted metadata directly, then asks the server to verify its exact size before creating a payload session. The original is read from `File.slice()` in bounded chunks, given the CLI filename header, age-encrypted locally, and uploaded directly to Drive. The browser sends no write bearer token. Drive sees only opaque numeric `<id>.meta` and `<id>` names. Upload sessions and their sealed age context exist only in provider memory, so reload, reopen, or vault lock ends the ability to resume; clearing history does not delete Drive files.
 8. **Media Preview Pipeline**: MP4 previews request a session and fetch encrypted ranges directly from Google Drive. The random-access age reader decrypts authenticated records in memory for MP4Box/MSE; optional disk caching stores encrypted ranges only. Native/fallback formats fetch a direct encrypted stream and use temporary plaintext browser storage where needed. The existing playback loops, seek, and preload behavior remain unchanged.
 
 ## Data Flow: Google OAuth to Decryption
 
-To access files, the user must first authenticate with Google OAuth, then provide a local encryption passphrase.
+The user signs in with Google, connects a Drive source from Sources, and unlocks the vault locally.
 
 ### System Interaction Mermaid Flow
 
@@ -37,7 +37,10 @@ sequenceDiagram
 
     User->>Client (React): Login via Google OAuth
     Client (React)->>Next.js API: Create Session (Better Auth)
-    Next.js API-->>Client (React): Auth session only; Drive credentials stay server-side
+    Next.js API-->>Client (React): Identity session
+    User->>Client (React): Connect Google Drive and approve Drive permissions
+    Client (React)->>Next.js API: Finish Drive consent and select a vault root
+    Next.js API-->>Client (React): Connected source ID
     
     User->>PassphraseGate: Enters Passphrase
     PassphraseGate->>Client (React): setPassphrase(password)
@@ -109,11 +112,11 @@ sequenceDiagram
 - Metadata saves update the existing `.meta` file's content only. The paired original payload and all Google Drive file naming/parent metadata remain untouched.
 - The `identityRef` derived from the passphrase is held strictly in memory and clears on reload or when the key is explicitly replaced or cleared.
 - The `.meta` blobs and payloads stored in Google Drive are completely opaque. Metadata is a zip containing JSON and thumbnails, while payloads contain a filename header and file bytes; both are encrypted using `age-encryption`.
-- The payload endpoint is authenticated `POST /api/drive/payload/{metaId}` and returns session JSON only. `GET` returns 405. The backend never fetches or relays the encrypted payload bytes.
+- The payload endpoint is authenticated `POST /api/sources/{sourceId}/payload/{metaId}` and returns session JSON only. `GET` returns 405. The backend never fetches or relays the encrypted payload bytes.
 - The backend mints a short-lived token requesting exactly `https://www.googleapis.com/auth/drive.readonly` and validates that Google returned exactly that scope. Only this read-only token is returned to the browser, held in the per-download or per-preview source closure, and cleared when the source closes or its parent aborts. It is not stored in localStorage, sessionStorage, OPFS, or React Query. Refresh tokens and write-capable credentials remain server-side.
 - Direct range reads require `partialDownloadAllowed` and a real HTTP 206. Google CORS does not expose `Content-Range`, so the source validates the exposed `Content-Length` against the requested range and authenticated encrypted size, then synthesizes `Content-Range` locally for the age reader. Payload ID and size stay pinned across token renewal. Authenticated age records still verify their contents.
 - Original-file downloads fetch encrypted payload bytes directly from Google Drive. Age decryption, filename parsing, and plaintext file creation all happen in the browser. Plaintext is not sent to the server.
-- Better Auth uses PostgreSQL through the `pg` pool. The server uses its internal auth API for OAuth refreshes while browser-facing token access paths are disabled.
+- Better Auth uses PostgreSQL through the `pg` pool. Shared storage routes authorize the signed-in user against the source. The Drive adapter checks that entries belong to the selected root. The server refreshes Drive tokens using the same Google OAuth client as sign-in and the refresh grant saved by the Drive connection flow.
 - For standard PostgreSQL URLs, legacy `sslmode=prefer`, `require`, or `verify-ca` is normalized to `verify-full` unless `uselibpqcompat=true`, preserving CA and hostname verification while avoiding the pg parser deprecation warning.
 - Native/fallback preview plaintext may be temporarily cached in browser storage for playback and replay. That cache is not uploaded, is removed on vault lock or when manually cleared, and expires after two hours of inactivity. MP4 previews use memory and optionally cache encrypted ranges, which are removed when the preview closes.
 

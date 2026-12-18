@@ -35,6 +35,7 @@ import { FileDeleteButton } from "@/components/file-delete-button";
 import { MediaPreviewButton } from "@/components/media-preview-button";
 import { getPreviewFileType } from "@/lib/preview-file-type";
 import { useFileDelete } from "@/components/file-delete-provider";
+import { useStorageSource } from "@/hooks/use-storage-source";
 
 interface MetaDetailModalProps {
   meta: DecryptedMeta | null;
@@ -115,6 +116,7 @@ function MetaDetailContent({
   onSaved?: (meta: DecryptedMeta) => void;
 }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
+  const { sourceId } = useStorageSource();
   const { deletedMetaFileIds } = useFileDelete();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -275,6 +277,7 @@ function MetaDetailContent({
       });
       ensureCurrent();
       const updatedDriveFile = await updateMetaFile(
+        sourceId,
         meta.driveFile.id,
         encrypted,
         meta.driveFile.modifiedTime

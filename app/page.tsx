@@ -64,7 +64,7 @@ export default function HomePage() {
 
   useEffect(() => {
     if (session) {
-      router.replace("/drive");
+      router.replace("/sources");
     }
   }, [session, router]);
 
@@ -73,7 +73,7 @@ export default function HomePage() {
     try {
       const res = await signIn.social({
         provider: "google",
-        callbackURL: "/drive",
+        callbackURL: "/sources",
       });
       if (res?.error) {
         setLoading(false);

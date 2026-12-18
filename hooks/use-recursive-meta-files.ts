@@ -3,7 +3,8 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCrypto } from "@/hooks/use-crypto";
-import { fetchMetaList, fetchSubfolders } from "@/lib/drive-client";
+import { useStorageSource } from "@/hooks/use-storage-source";
+import { fetchMetaBytes, fetchMetaList, fetchSubfolders } from "@/lib/drive-client";
 import {
   createPendingMetaFile,
   createResolvedMetaFile,
@@ -34,6 +35,7 @@ export function useRecursiveMetaFiles(
   rootFolderName?: string,
 ): UseRecursiveMetaFilesResult {
   const { hasPassphrase, keyVersion, getPassphrase, registerSensitiveCleanup, setDismissedPassphraseError } = useCrypto();
+  const { sourceId } = useStorageSource();
   const queryClient = useQueryClient();
 
   const [isCrawling, setIsCrawling] = useState(true);
@@ -48,6 +50,7 @@ export function useRecursiveMetaFiles(
   const cancelRequestedRef = useRef(false);
   const activeFetchesRef = useRef<Set<AbortController>>(new Set());
   const activeWorkersRef = useRef<Worker[]>([]);
+  const crawlAbortRef = useRef<AbortController | null>(null);
   const decryptionAbortRef = useRef<AbortController | null>(null);
   const latestFilesRef = useRef<ProgressiveMetaFile[]>([]);
 
@@ -56,6 +59,7 @@ export function useRecursiveMetaFiles(
   }, [files]);
 
   const clearSensitiveState = useCallback(() => {
+    crawlAbortRef.current?.abort();
     cancelRequestedRef.current = true;
     decryptionAbortRef.current?.abort();
     decryptionAbortRef.current = null;
@@ -79,7 +83,9 @@ export function useRecursiveMetaFiles(
   useEffect(() => {
     if (!rootFolderId || !hasPassphrase) return;
 
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    crawlAbortRef.current = controller;
 
     async function crawl() {
       setIsCrawling(true);
@@ -93,10 +99,10 @@ export function useRecursiveMetaFiles(
 
       try {
         while (queue.length > 0) {
-          if (!active) return;
+          signal.throwIfAborted();
           const currentId = queue.shift()!;
           const currentPath = pathMap[currentId];
-          const subfolders = await fetchSubfolders(currentId, refreshKey > 0);
+          const subfolders = await fetchSubfolders(sourceId, currentId, signal);
           for (const sub of subfolders) {
             if (!foundIds.includes(sub.id)) {
               foundIds.push(sub.id);
@@ -106,13 +112,13 @@ export function useRecursiveMetaFiles(
           }
         }
 
-        if (active) {
+        if (!signal.aborted) {
           setDiscoveredFolderIds(foundIds);
           setFolderIdToPath(pathMap);
           setIsCrawling(false);
         }
       } catch (err) {
-        if (active) {
+        if (!signal.aborted) {
           setCrawlerError(err instanceof Error ? err.message : String(err));
           setIsCrawling(false);
         }
@@ -120,17 +126,21 @@ export function useRecursiveMetaFiles(
     }
 
     crawl();
-    return () => { active = false; };
-  }, [rootFolderId, rootFolderName, refreshKey, keyVersion, hasPassphrase]);
+    return () => {
+      controller.abort();
+      if (crawlAbortRef.current === controller) crawlAbortRef.current = null;
+    };
+  }, [rootFolderId, rootFolderName, refreshKey, keyVersion, hasPassphrase, sourceId]);
 
   // 2. Fetch all meta file lists for all discovered folders in parallel
   const { data: driveFiles, error: listError, isLoading: isListLoading } = useQuery<
     (DriveMetaFile & { folderId: string })[]
   >({
     queryKey: ["recursive-meta-list", rootFolderId, discoveredFolderIds, keyVersion, refreshKey],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const promises = discoveredFolderIds.map(async (folderId) => {
-        const fileList = await fetchMetaList(folderId, refreshKey > 0);
+        const fileList = await fetchMetaList(sourceId, folderId, signal);
+        signal.throwIfAborted();
         // Seed per-folder list cache so global search modal picks them up
         queryClient.setQueryData(["meta-list", folderId, keyVersion, refreshKey], fileList);
         return fileList.map((f) => ({ ...f, folderId }));
@@ -268,12 +278,7 @@ export function useRecursiveMetaFiles(
           activeFetches.add(controller);
           let bytes: Uint8Array;
           try {
-            const res = await fetch(`/api/drive/meta/${file.id}`, {
-              signal: controller.signal,
-              cache: refreshKey > 0 ? "no-store" : undefined,
-            });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            bytes = new Uint8Array(await res.arrayBuffer());
+            bytes = await fetchMetaBytes(sourceId, file.id, controller.signal);
           } finally {
             activeFetches.delete(controller);
           }
@@ -365,7 +370,7 @@ export function useRecursiveMetaFiles(
       if (activeWorkersRef.current === workers) activeWorkersRef.current = [];
       if (decryptionAbortRef.current === decryptionAbort) decryptionAbortRef.current = null;
     };
-  }, [driveFiles, hasPassphrase, keyVersion, getPassphrase, queryClient, refreshKey, rootFolderId]);
+  }, [driveFiles, hasPassphrase, keyVersion, getPassphrase, queryClient, refreshKey, rootFolderId, sourceId]);
 
   const queryError = crawlerError || listError || decryptError;
   const errorMsg = queryError

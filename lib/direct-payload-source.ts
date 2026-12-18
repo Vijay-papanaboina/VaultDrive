@@ -30,6 +30,7 @@ export interface DirectPayloadSession {
 export interface DirectPayloadSourceOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  sessionUrl: string;
 }
 
 export interface DirectPayloadSource {
@@ -287,7 +288,7 @@ function googleResponseError(status: number): Error {
 
 export function createDirectPayloadSource(
   metaFileId: string,
-  { signal: parentSignal, fetchImpl = fetch }: DirectPayloadSourceOptions = {}
+  { signal: parentSignal, fetchImpl = fetch, sessionUrl }: DirectPayloadSourceOptions
 ): DirectPayloadSource {
   if (!META_FILE_ID.test(metaFileId)) {
     throw new Error("The requested payload is invalid.");
@@ -329,7 +330,7 @@ export function createDirectPayloadSource(
     const pending = (async () => {
       let response: Response;
       try {
-        response = await fetchImpl(`/api/drive/payload/${encodeURIComponent(metaFileId)}`, {
+        response = await fetchImpl(sessionUrl, {
           method: "POST",
           credentials: "same-origin",
           cache: "no-store",

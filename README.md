@@ -6,7 +6,7 @@ All sensitive cryptographic operations, including passphrase-derived key creatio
 
 ## Core Features
 
-- **Google Drive Storage Backend**: Authenticate via Google OAuth to use your existing Google Drive as the storage layer for your encrypted vault.
+- **Google Drive Storage Backend**: Sign in to VaultDrive, then connect Google Drive from Sources and choose an existing vault folder or My Drive.
 - **End-to-End Encryption**: Files and their metadata (stored as `.meta` zip archives in Google Drive) are encrypted using `age-encryption`. The passphrase you provide never leaves your browser; it derives an in-memory X25519 identity key.
 - **Passphrase Gating**: A secure modal blocks access until a passphrase is entered. The passphrase derives an in-memory age identity; it is not pre-validated, and incorrect-key errors surface when metadata or payloads are decrypted.
 - **Global, Local, and Recursive Search**:
@@ -64,16 +64,18 @@ Use Node.js 22.18 or newer for the app and local preview tests.
    BETTER_AUTH_SECRET=your_secret_here
    AUTH_GOOGLE_ID=your_google_oauth_client_id
    AUTH_GOOGLE_SECRET=your_google_oauth_client_secret
+   STORAGE_CREDENTIAL_KEY=your_64_hex_digit_encryption_key
    ```
    Set `DATABASE_URL` to a standard PostgreSQL connection URI. For a TLS-required hosted database, include `sslmode=verify-full`, for example `postgresql://user:password@db.example.com:5432/vaultdrive?sslmode=verify-full`. Local PostgreSQL may omit the `sslmode` query parameter when its server does not require TLS.
-   Ensure your Google OAuth application has the `https://www.googleapis.com/auth/drive` scope enabled for server-side Drive operations. The backend requests a separate short-lived token with exactly `https://www.googleapis.com/auth/drive.readonly` for direct browser payload reads. Existing users must sign in again after changing OAuth scopes so Google can issue the required server-side grant.
+   VaultDrive uses the same Google OAuth web client for identity-only sign-in and manual Drive consent. In Google Auth Platform, keep the existing `$BETTER_AUTH_URL/api/auth/callback/google` authorized redirect URI and add `$BETTER_AUTH_URL/api/sources/connect/google/callback` to the same client. Enable the Google Drive API for its project. VaultDrive requests Drive access when the user clicks **Connect Google Drive**. The backend issues a short-lived read-only Google access token for direct browser payload reads. Google grants that token account-wide read access, while VaultDrive restricts its own routes to the selected folder. Generate the storage encryption key with `openssl rand -hex 32`, keep it in deployment secrets, and retain it across deploys so existing storage grants remain readable.
 
-3. **Initialize Better Auth Tables**:
+3. **Initialize PostgreSQL Tables**:
    Set `DATABASE_URL` to a real PostgreSQL connection, then run:
    ```bash
    pnpm db:migrate
+   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_storage_connections.sql
    ```
-   This initializes or updates the Better Auth tables. Start or restart the development server, then sign in.
+   Run the storage migration after Better Auth creates its user table. Start or restart the development server, then sign in.
 
 4. **Run the Development Server**:
    ```bash
@@ -83,6 +85,6 @@ Use Node.js 22.18 or newer for the app and local preview tests.
    ```
    The first development run or production build downloads and verifies the pinned Mozilla PDF.js generic viewer release. The app serves the resulting assets locally from `public/pdf-viewer`.
 
-5. Open [http://localhost:3000](http://localhost:3000) to login via Google and access your encrypted drive.
+5. Open [http://localhost:3000](http://localhost:3000) to sign in. From Sources choose **Connect Google Drive**, authorize the connection, and pick an existing VaultDrive folder or My Drive. Existing files stay in Drive and use the same VaultDrive passphrase.
 
-Deploy the frontend and backend together. The old payload GET proxy returns 405, and the old upload chunk relay returns 410. In browser network tools, original payload GETs, preview Range requests, and upload chunk PUTs should target Google Drive. Session setup, metadata completion, and other JSON control requests should target the app.
+Deploy the frontend and backend together. In browser network tools, original payload GETs, preview Range requests, and upload chunk PUTs should target Google Drive. Session setup, metadata completion, and other control requests should target `/api/sources/{sourceId}/...`. See the [cloud storage plan](./docs/cloud-storage/README.md) for the connector architecture.

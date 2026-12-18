@@ -1,15 +1,15 @@
-import type { DriveFolder, DriveMetaFile, BreadcrumbItem, DriveListResponse } from "@/types";
+import type { DriveFolder, DriveMetaFile, DriveListResponse } from "@/types";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 
 export class DriveApiError extends Error {
-  constructor(
-    message: string,
-    public readonly status: number
-  ) {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
     super(message);
     this.name = "DriveApiError";
+    this.status = status;
   }
 }
 
@@ -105,10 +105,11 @@ async function listAll(
  */
 export async function listFolders(
   accessToken: string,
-  parentId: string = "root"
+  parentId: string = "root",
+  signal?: AbortSignal
 ): Promise<DriveFolder[]> {
   const q = `'${escapeDriveQueryValue(parentId)}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-  const files = await listAll(accessToken, q, "id,name,modifiedTime,parents");
+  const files = await listAll(accessToken, q, "id,name,modifiedTime,parents", signal);
   return files as DriveFolder[];
 }
 
@@ -117,10 +118,11 @@ export async function listFolders(
  */
 export async function listMetaFiles(
   accessToken: string,
-  folderId: string
+  folderId: string,
+  signal?: AbortSignal
 ): Promise<DriveMetaFile[]> {
   const q = `'${escapeDriveQueryValue(folderId)}' in parents and fileExtension = 'meta' and trashed = false`;
-  const files = await listAll(accessToken, q, "id,name,size,modifiedTime,createdTime,appProperties") as Array<DriveMetaFile & {
+  const files = await listAll(accessToken, q, "id,name,size,modifiedTime,createdTime,appProperties", signal) as Array<DriveMetaFile & {
     appProperties?: Record<string, string>;
   }>;
   return files
@@ -152,12 +154,13 @@ function parseMetaByteLength(
  */
 export async function getMetaFileStream(
   accessToken: string,
-  fileId: string
+  fileId: string,
+  signal?: AbortSignal
 ): Promise<Response> {
   const fileRes = await driveGet(
     accessToken,
     `/files/${encodeURIComponent(fileId)}`,
-    { fields: "id,name,size" }
+    { fields: "id,name,size" }, {}, signal
   );
   const file = await fileRes.json() as { name?: string; size?: string };
   if (!file.name || !/\.meta$/i.test(file.name)) {
@@ -168,16 +171,21 @@ export async function getMetaFileStream(
   const contentRes = await driveGet(
     accessToken,
     `/files/${encodeURIComponent(fileId)}`,
-    { alt: "media" }
+    { alt: "media" }, {}, signal
   );
   // Drive can legitimately send this response chunked, without a
   // Content-Length header. When it is present, use it as an early consistency
   // check; the bounded stream below remains the authoritative verification.
   const contentLength = contentRes.headers.get("content-length");
   if (contentLength !== null) {
-    const contentByteLength = parseMetaByteLength(contentLength, "content length");
-    if (contentByteLength !== expectedByteLength) {
-      throw new DriveApiError("Drive metadata size changed during download", 502);
+    try {
+      const contentByteLength = parseMetaByteLength(contentLength, "content length");
+      if (contentByteLength !== expectedByteLength) {
+        throw new DriveApiError("Drive metadata size changed during download", 502);
+      }
+    } catch (error) {
+      await contentRes.body?.cancel().catch(() => undefined);
+      throw error;
     }
   }
   if (!contentRes.body) {
@@ -1088,7 +1096,8 @@ function validateUploadBindings(meta: PayloadPairDriveFile, payload: PayloadPair
 async function resolvePayloadFile(
   accessToken: string,
   metaFileId: string,
-  signal?: AbortSignal
+  authorizeParent: (id: string, signal: AbortSignal) => Promise<void>,
+  signal: AbortSignal
 ): Promise<PayloadPairDriveFile> {
   const metaRes = await driveGet(
     accessToken,
@@ -1104,18 +1113,15 @@ async function resolvePayloadFile(
   }
   if (metaFile.trashed === true) throw new DriveApiError("Drive metadata file was not found", 404);
   if (metaFile.trashed !== false) throw new DriveApiError("Drive returned invalid metadata file state", 502);
-  if (metaFile.mimeType === DRIVE_FOLDER_MIME_TYPE) {
-    throw new DriveApiError("Folders cannot be downloaded as file pairs", 400);
-  }
-
-  if (!/\.meta$/i.test(metaFile.name)) {
-    throw new Error("The requested file is not a metadata file");
-  }
-
   const parentId = metaFile.parents?.[0];
-  if (!parentId) {
-    throw new Error("Metadata file has no parent folder");
+  if (
+    !parentId || metaFile.parents?.length !== 1 ||
+    typeof metaFile.name !== "string" || !/\.meta$/i.test(metaFile.name) ||
+    metaFile.mimeType === DRIVE_FOLDER_MIME_TYPE || metaFile.mimeType === "application/vnd.google-apps.shortcut"
+  ) {
+    throw new DriveApiError("Drive metadata file was not found", 404);
   }
+  await authorizeParent(parentId, signal);
 
   const payloadName = metaFile.name.replace(/\.meta$/i, "");
   const q = `'${escapeDriveQueryValue(parentId)}' in parents and name = '${escapeDriveQueryValue(payloadName)}' and trashed = false`;
@@ -1134,8 +1140,8 @@ async function resolvePayloadFile(
   }
   if (payload.trashed === true) throw new DriveApiError("The paired payload was not found", 404);
   if (payload.trashed !== false) throw new DriveApiError("Drive returned invalid payload state", 502);
-  if (payload.mimeType === DRIVE_FOLDER_MIME_TYPE) {
-    throw new DriveApiError("Folders cannot be downloaded as file pairs", 400);
+  if (payload.mimeType === DRIVE_FOLDER_MIME_TYPE || payload.mimeType === "application/vnd.google-apps.shortcut") {
+    throw new DriveApiError("Only regular files can be downloaded as file pairs", 400);
   }
 
   const expectedSize = payload.appProperties?.[VAULTDRIVE_EXPECTED_PAYLOAD_SIZE_PROPERTY];
@@ -1286,13 +1292,15 @@ function toDownloadSession(
 export async function createPayloadDownloadSession(
   accessToken: string,
   metaFileId: string,
+  authorizeParent: (id: string, signal: AbortSignal) => Promise<void>,
   signal?: AbortSignal
 ): Promise<PayloadDownloadSession> {
   const deadlineSignal = AbortSignal.timeout(MAX_DOWNLOAD_SESSION_MS);
   const combinedSignal = signal ? AbortSignal.any([signal, deadlineSignal]) : deadlineSignal;
 
   try {
-    const payloadFile = await resolvePayloadFile(accessToken, metaFileId, combinedSignal);
+    if (!DRIVE_FILE_ID_PATTERN.test(metaFileId)) throw new DriveApiError("Invalid Drive entry.", 400);
+    const payloadFile = await resolvePayloadFile(accessToken, metaFileId, authorizeParent, combinedSignal);
     if (!payloadFile.size || !/^\d+$/.test(payloadFile.size)) {
       throw new DriveApiError("Encrypted payload size is invalid", 502);
     }
@@ -1369,33 +1377,26 @@ export async function createPayloadDownloadSession(
   }
 }
 
-/**
- * Resolve a folderId to a breadcrumb path array.
- * Walks the parents chain up to Drive root and stops if Drive returns a cycle.
- */
-export async function getFolderPath(
-  accessToken: string,
-  folderId: string
-): Promise<BreadcrumbItem[]> {
-  const crumbs: BreadcrumbItem[] = [];
-  let currentId = folderId;
-  const visited = new Set<string>();
+export interface DriveNode {
+  id: string;
+  name: string;
+  mimeType: string;
+  parents?: string[];
+  trashed: boolean;
+}
 
-  while (currentId !== "root" && !visited.has(currentId)) {
-    visited.add(currentId);
-
-    const res = await driveGet(accessToken, `/files/${encodeURIComponent(currentId)}`, {
-      fields: "id,name,parents",
-    });
-    const file: { id: string; name: string; parents?: string[] } =
-      await res.json();
-
-    crumbs.unshift({ id: file.id, name: file.name });
-
-    const parent = file.parents?.[0];
-    if (!parent) break;
-    currentId = parent;
+export async function getDriveNode(accessToken: string, fileId: string, signal?: AbortSignal): Promise<DriveNode> {
+  if (!DRIVE_FILE_ID_PATTERN.test(fileId)) throw new DriveApiError("Invalid Drive entry.", 400);
+  const response = await driveGet(accessToken, `/files/${encodeURIComponent(fileId)}`, {
+    fields: "id,name,mimeType,parents,trashed",
+    supportsAllDrives: "true",
+  }, {}, signal);
+  const value: DriveNode = await response.json();
+  if (!value || typeof value.id !== "string" || !DRIVE_FILE_ID_PATTERN.test(value.id) || (fileId !== "root" && value.id !== fileId) ||
+    typeof value.name !== "string" || typeof value.mimeType !== "string" || typeof value.trashed !== "boolean" ||
+    (value.parents !== undefined && (!Array.isArray(value.parents) ||
+      value.parents.some((parent) => typeof parent !== "string" || !DRIVE_FILE_ID_PATTERN.test(parent))))) {
+    throw new DriveApiError("Google returned invalid entry metadata.", 502);
   }
-
-  return crumbs;
+  return value;
 }

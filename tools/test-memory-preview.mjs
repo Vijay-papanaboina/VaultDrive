@@ -123,7 +123,7 @@ function withMockedDrive(encrypted, onRange) {
   const calls = [];
   globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url.startsWith("/api/drive/payload/")) {
+    if (url === "/api/sources/preview-storage/payload/preview-meta") {
       assert.equal(init.method, "POST");
       return Response.json({
         downloadUri: "https://www.googleapis.com/drive/v3/files/preview-payload",
@@ -168,6 +168,7 @@ function withMockedDrive(encrypted, onRange) {
 function createOptions({ signal, maxBytes, onProgress }) {
   return {
     identity: IDENTITY,
+    sourceId: "preview-storage",
     metaFileId: "preview-meta",
     mime: "application/octet-stream",
     maxBytes,

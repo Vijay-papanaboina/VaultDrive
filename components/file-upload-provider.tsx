@@ -13,6 +13,8 @@ import {
   type ResumablePayloadContext,
 } from "@/lib/resumable-payload";
 import { useCrypto } from "@/hooks/use-crypto";
+import { useStorageSource } from "@/hooks/use-storage-source";
+import { storageApiPath } from "@/lib/storage-paths";
 import {
   directResumableUpload,
   DRIVE_UPLOAD_CHUNK_BYTES,
@@ -39,6 +41,7 @@ export interface UploadItem {
 
 interface UploadSession {
   id: string;
+  sourceId: string;
   folderId: string;
   filename: string;
   descriptor: PayloadDescriptor;
@@ -131,11 +134,11 @@ function uploadErrorMessage(error: unknown, finalizing = false): string {
   return error instanceof Error ? error.message : "Upload failed.";
 }
 
-async function finalizeLegacyPayload(metaFileId: string, payloadFileId: string): Promise<void> {
+async function finalizeLegacyPayload(sourceId: string, metaFileId: string, payloadFileId: string): Promise<void> {
   const body = JSON.stringify({ metaFileId, payloadFileId });
   for (let attempt = 0; attempt < FINALIZATION_ATTEMPTS; attempt++) {
     try {
-      const response = await fetch("/api/drive/upload/complete", {
+      const response = await fetch(storageApiPath(sourceId, "upload/complete"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body,
@@ -182,6 +185,7 @@ async function uploadEncryptedMeta(sessionUrl: string, encryptedMeta: Uint8Array
 
 export function FileUploadProvider({ children }: { children: React.ReactNode }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
+  const { sourceId } = useStorageSource();
   const [uploadItems, setUploadItemsState] = useState<Record<string, UploadItem>>({});
   const uploadItemsRef = useRef<Record<string, UploadItem>>({});
   const setUploadItems = useCallback((update: Record<string, UploadItem> | ((previous: Record<string, UploadItem>) => Record<string, UploadItem>)) => {
@@ -193,7 +197,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
   const controllersRef = useRef(new Map<string, AbortController>());
   const setupControllersRef = useRef(new Map<string, AbortController>());
   const cleanupControllersRef = useRef(new Map<string, AbortController>());
-  const remoteTargetsRef = useRef(new Map<string, { metaFileId: string; payloadFileId?: string }>());
+  const remoteTargetsRef = useRef(new Map<string, { sourceId: string; metaFileId: string; payloadFileId?: string }>());
   const cleanupPromisesRef = useRef(new Map<string, Promise<void>>());
   const cancelRequestedRef = useRef(new Set<string>());
   const readersRef = useRef(new Set<ReadableStreamDefaultReader<Uint8Array>>());
@@ -237,7 +241,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
 
   const cleanupRemoteTarget = useCallback((
     id: string,
-    target: { metaFileId: string; payloadFileId?: string },
+    target: { sourceId: string; metaFileId: string; payloadFileId?: string },
     generation: number
   ): Promise<void> => {
     if (generation !== sensitiveGenerationRef.current) {
@@ -249,15 +253,18 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     cleanupControllersRef.current.set(id, controller);
 
     const cleanup = (async () => {
-      const response = await fetch("/api/drive/upload/cleanup", {
+      const response = await fetch(storageApiPath(target.sourceId, "upload/cleanup"), {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(target),
+        body: JSON.stringify({
+          metaFileId: target.metaFileId,
+          ...(target.payloadFileId ? { payloadFileId: target.payloadFileId } : {}),
+        }),
         signal: controller.signal,
       });
       if (!response.ok) throw new Error("Remote cleanup failed. Retry cancellation later.");
       const current = remoteTargetsRef.current.get(id);
-      if (current?.metaFileId === target.metaFileId && current.payloadFileId === target.payloadFileId) {
+      if (current?.sourceId === target.sourceId && current.metaFileId === target.metaFileId && current.payloadFileId === target.payloadFileId) {
         remoteTargetsRef.current.delete(id);
       }
     })();
@@ -424,7 +431,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       if (offset !== state.encryptedSize) throw new Error("Encrypted stream ended before Drive received all bytes.");
       if (state.finalizationRequired !== false) {
         updateItem(id, { stage: "finalizing", bytesUploaded: offset, error: undefined });
-        await finalizeLegacyPayload(state.metaFileId, state.payloadFileId);
+        await finalizeLegacyPayload(state.sourceId, state.metaFileId, state.payloadFileId);
         ensureCurrent();
       }
       delete sessionsRef.current[id];
@@ -488,7 +495,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       updateItem(id, { stage: "meta", encryptedSize });
       const encryptedMeta = await encryptMetaZip(identity, { details: input.details, thumbnailBytes: input.thumbnailBytes, thumbnailFilename: input.thumbnailFilename });
       ensureCurrent();
-      const metaResponse = await fetch("/api/drive/upload/meta", {
+      const metaResponse = await fetch(storageApiPath(sourceId, "upload/meta"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ folderId: input.folderId, encryptedMetaSize: encryptedMeta.byteLength, opaqueId: input.opaqueId }),
@@ -501,7 +508,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         throw new Error("Drive returned an invalid metadata upload session.");
       }
       createdMetaFileId = meta.metaFile.id;
-      const remoteTarget = { metaFileId: createdMetaFileId };
+      const remoteTarget = { sourceId, metaFileId: createdMetaFileId };
       remoteTargetsRef.current.set(id, remoteTarget);
       updateItem(id, { stage: "meta", metaFileId: createdMetaFileId });
       if (typeof meta.sessionUrl !== "string") throw new Error("Drive returned an invalid metadata upload session.");
@@ -509,7 +516,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       await uploadEncryptedMeta(metaSessionUrl, encryptedMeta, setupController.signal);
       ensureCurrent();
 
-      const metaCompleteResponse = await fetch("/api/drive/upload/meta-complete", {
+      const metaCompleteResponse = await fetch(storageApiPath(sourceId, "upload/meta-complete"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ metaFileId: createdMetaFileId }),
@@ -518,7 +525,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       ensureCurrent();
       if (!metaCompleteResponse.ok) throw new Error(await responseMessage(metaCompleteResponse));
 
-      const sessionResponse = await fetch("/api/drive/upload/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metaFileId: createdMetaFileId, encryptedSize }), signal: setupController.signal });
+      const sessionResponse = await fetch(storageApiPath(sourceId, "upload/session"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metaFileId: createdMetaFileId, encryptedSize }), signal: setupController.signal });
       ensureCurrent();
       if (!sessionResponse.ok) throw new Error(await responseMessage(sessionResponse));
       const session = await sessionResponse.json() as { payloadFileId: string; sessionUrl: string; finalizationRequired?: boolean };
@@ -526,11 +533,11 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         throw new Error("Drive returned an invalid payload upload session.");
       }
       createdPayloadFileId = session.payloadFileId;
-      remoteTargetsRef.current.set(id, { metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
+      remoteTargetsRef.current.set(id, { sourceId, metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
       updateItem(id, { metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
       const sessionUrl = validateDriveUploadSessionUrl(session.sessionUrl);
       const state: UploadSession = {
-        id, folderId: input.folderId, filename: input.payloadName, descriptor, sessionUrl,
+        id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor, sessionUrl,
         metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
         context: await sealUploadContext(identity, context), finalizationRequired: session.finalizationRequired,
       };
@@ -545,7 +552,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         let cleanupFailed = false;
         const remoteTarget = remoteTargetsRef.current.get(id);
         const target = remoteTarget ?? (createdMetaFileId
-          ? { metaFileId: createdMetaFileId, ...(createdPayloadFileId ? { payloadFileId: createdPayloadFileId } : {}) }
+          ? { sourceId, metaFileId: createdMetaFileId, ...(createdPayloadFileId ? { payloadFileId: createdPayloadFileId } : {}) }
           : undefined);
         if (!sessionReady) {
           const alreadyCleanedByCancellation = cancelRequestedRef.current.has(id) && !remoteTarget;
@@ -589,7 +596,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
       if (setupController.signal.aborted) cancelRequestedRef.current.delete(id);
     }
-  }, [cleanupRemoteTarget, setUploadItems, updateItem, uploadPayload]);
+  }, [cleanupRemoteTarget, setUploadItems, updateItem, uploadPayload, sourceId]);
 
   const resumeUpload = useCallback(async (id: string, file: File) => {
     if (setupControllersRef.current.has(id) || controllersRef.current.has(id)) {
@@ -628,9 +635,9 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     const state = sessionsRef.current[id];
     const item = uploadItems[id];
     const target = remoteTargetsRef.current.get(id) ?? (state
-      ? { metaFileId: state.metaFileId, payloadFileId: state.payloadFileId }
+      ? { sourceId: state.sourceId, metaFileId: state.metaFileId, payloadFileId: state.payloadFileId }
       : item?.metaFileId
-        ? { metaFileId: item.metaFileId, ...(item.payloadFileId ? { payloadFileId: item.payloadFileId } : {}) }
+        ? { sourceId, metaFileId: item.metaFileId, ...(item.payloadFileId ? { payloadFileId: item.payloadFileId } : {}) }
         : undefined);
     const hasRunner = () => setupControllersRef.current.has(id) || controllersRef.current.has(id);
     if (target && generation === sensitiveGenerationRef.current) {
@@ -656,7 +663,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     }
     setUploadItems((previous) => { const next = { ...previous }; delete next[id]; return next; });
     if (!hasRunner()) cancelRequestedRef.current.delete(id);
-  }, [setUploadItems, updateItem, uploadItems, cleanupRemoteTarget]);
+  }, [setUploadItems, updateItem, uploadItems, cleanupRemoteTarget, sourceId]);
 
   const clearUploadHistory = useCallback(() => {
     const runningIds = new Set([

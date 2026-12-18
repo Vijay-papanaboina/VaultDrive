@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMetaFiles } from "@/hooks/use-meta-files";
 import { useCrypto } from "@/hooks/use-crypto";
+import { useStorageSource } from "@/hooks/use-storage-source";
 import { FolderList } from "@/components/folder-list";
 import { BreadcrumbNav } from "@/components/breadcrumb-nav";
 import { DecryptionErrorDialog } from "@/components/decryption-error-dialog";
@@ -22,6 +23,7 @@ interface FolderViewProps {
 
 export function FolderView({ folderId }: FolderViewProps) {
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const { sourceId } = useStorageSource();
   const {
     clearPassphrase,
     dismissedPassphraseError,
@@ -44,7 +46,7 @@ export function FolderView({ folderId }: FolderViewProps) {
     error: foldersError,
   } = useQuery<DriveFolder[]>({
     queryKey: ["subfolders", folderId, refreshKey],
-    queryFn: () => fetchSubfolders(folderId, refreshKey > 0),
+    queryFn: ({ signal }) => fetchSubfolders(sourceId, folderId, signal),
     enabled: !!folderId,
   });
 
@@ -54,7 +56,7 @@ export function FolderView({ folderId }: FolderViewProps) {
     error: pathError,
   } = useQuery<BreadcrumbItem[]>({
     queryKey: ["breadcrumbs", folderId, refreshKey],
-    queryFn: () => fetchBreadcrumbs(folderId, refreshKey > 0),
+    queryFn: ({ signal }) => fetchBreadcrumbs(sourceId, folderId, signal),
     enabled: !!folderId,
   });
 

@@ -1,11 +1,13 @@
 import { runParallelDownload } from "@/lib/parallel-download";
 import { openRandomAccessAgeReader } from "@/lib/random-access-age-reader";
+import { openStorageRead } from "@/lib/storage-read";
 
 const PREVIEW_DOWNLOAD_CHUNK_BYTES = 3 * 1024 * 1024;
 const MEBIBYTE_BYTES = 1024 * 1024;
 
 export interface MemoryPreviewDownloadOptions {
   identity: string;
+  sourceId: string;
   metaFileId: string;
   mime: string;
   maxBytes: number;
@@ -24,6 +26,7 @@ function assertActive(signal: AbortSignal) {
 
 export async function downloadMemoryPreview({
   identity,
+  sourceId,
   metaFileId,
   mime,
   maxBytes,
@@ -39,7 +42,11 @@ export async function downloadMemoryPreview({
   }
   assertActive(signal);
 
-  const reader = await openRandomAccessAgeReader({ identity, metaFileId, signal });
+  const reader = await openRandomAccessAgeReader({
+    identity,
+    signal,
+    source: openStorageRead(sourceId, metaFileId, { signal }),
+  });
   const chunks: Uint8Array<ArrayBuffer>[] = [];
 
   try {

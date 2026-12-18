@@ -3,7 +3,8 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCrypto } from "@/hooks/use-crypto";
-import { fetchMetaList } from "@/lib/drive-client";
+import { useStorageSource } from "@/hooks/use-storage-source";
+import { fetchMetaBytes, fetchMetaList } from "@/lib/drive-client";
 import {
   createPendingMetaFile,
   createResolvedMetaFile,
@@ -31,12 +32,13 @@ export function useMetaFiles(
   initialFiles?: DriveMetaFile[]
 ): UseMetaFilesResult {
   const { hasPassphrase, keyVersion, getPassphrase, registerSensitiveCleanup, setDismissedPassphraseError } = useCrypto();
+  const { sourceId } = useStorageSource();
   const queryClient = useQueryClient();
   const [refreshKey, setRefreshKey] = useState(0);
 
   const { data: driveFiles, error: listError, isLoading: isListLoading } = useQuery<DriveMetaFile[]>({
     queryKey: ["meta-list", folderId, keyVersion, refreshKey],
-    queryFn: () => fetchMetaList(folderId, refreshKey > 0),
+    queryFn: ({ signal }) => fetchMetaList(sourceId, folderId, signal),
     enabled: !!folderId && hasPassphrase,
     initialData: refreshKey === 0 ? initialFiles : undefined,
   });
@@ -164,12 +166,7 @@ export function useMetaFiles(
           activeFetches.add(controller);
           let bytes: Uint8Array;
           try {
-            const res = await fetch(`/api/drive/meta/${file.id}`, {
-              signal: controller.signal,
-              cache: refreshKey > 0 ? "no-store" : undefined,
-            });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            bytes = new Uint8Array(await res.arrayBuffer());
+            bytes = await fetchMetaBytes(sourceId, file.id, controller.signal);
           } finally {
             activeFetches.delete(controller);
           }
@@ -281,6 +278,7 @@ export function useMetaFiles(
     };
   }, [
     folderId,
+    sourceId,
     hasPassphrase,
     keyVersion,
     driveFiles,

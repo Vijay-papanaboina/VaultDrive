@@ -3,16 +3,20 @@
 import Link from "next/link";
 import { ChevronRight, Home } from "lucide-react";
 import type { BreadcrumbItem } from "@/types";
+import { useStorageSource } from "@/hooks/use-storage-source";
+import { storageBrowsePath } from "@/lib/storage-paths";
 
 interface BreadcrumbNavProps {
   path: BreadcrumbItem[];
 }
 
 export function BreadcrumbNav({ path }: BreadcrumbNavProps) {
+  const { sourceId } = useStorageSource();
+  const rootHref = storageBrowsePath(sourceId, "root");
   return (
     <nav aria-label="Folder path" className="flex items-center gap-1 text-sm">
       <Link
-        href="/drive"
+        href={rootHref}
         id="breadcrumb-root"
         className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted-foreground transition-colors hover:text-foreground"
       >
@@ -33,7 +37,7 @@ export function BreadcrumbNav({ path }: BreadcrumbNavProps) {
                 </span>
               ) : (
                 <Link
-                  href={`/drive/${item.id}`}
+                  href={storageBrowsePath(sourceId, item.id)}
                   id={`breadcrumb-${item.id}`}
                   className="rounded-md px-1.5 py-0.5 text-muted-foreground transition-colors hover:text-foreground"
                 >

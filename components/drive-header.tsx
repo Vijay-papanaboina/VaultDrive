@@ -10,6 +10,8 @@ import { useCrypto } from "@/hooks/use-crypto";
 import { useFileDownload, type DownloadStage } from "@/components/file-download-provider";
 import { GlobalSearchModal } from "@/components/global-search-modal";
 import { useFileUpload } from "@/components/file-upload-provider";
+import { useStorageSource } from "@/hooks/use-storage-source";
+import { storageBrowsePath } from "@/lib/storage-paths";
 import {
   Dialog,
   DialogContent,
@@ -31,6 +33,7 @@ function formatDownloadBytes(bytes: number): string {
 }
 
 export function DriveHeader() {
+  const source = useStorageSource();
   const { requestDeleteMany } = useFileDelete();
   const {
     isSelectionMode,
@@ -171,11 +174,18 @@ export function DriveHeader() {
       <header className="sticky top-0 z-40 border-b border-white/8 bg-background/80 backdrop-blur-xl">
         <div className="mx-auto flex min-h-14 max-w-7xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 sm:px-6">
           {/* Logo / brand */}
-          <Link href="/drive" className="cursor-pointer flex items-center gap-2 font-semibold text-foreground">
+          <Link href={storageBrowsePath(source.sourceId, "root")} className="cursor-pointer flex items-center gap-2 font-semibold text-foreground">
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-600/20 border border-violet-500/30">
               <Lock className="h-3.5 w-3.5 text-violet-400" />
             </div>
             <span>VaultDrive</span>
+          </Link>
+
+          <span className="max-w-40 truncate text-xs text-muted-foreground" title={source.label}>
+            {source.label}
+          </span>
+          <Link href="/sources" className="text-xs text-muted-foreground transition-colors hover:text-foreground">
+            Sources
           </Link>
 
           <div className="flex flex-1 flex-wrap items-center justify-end gap-3">

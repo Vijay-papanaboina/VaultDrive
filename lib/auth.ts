@@ -11,18 +11,25 @@ export const auth = betterAuth({
     google: {
       clientId: process.env.AUTH_GOOGLE_ID!,
       clientSecret: process.env.AUTH_GOOGLE_SECRET!,
-      scope: [
-        "openid",
-        "email",
-        "profile",
-        // Editing the existing CLI-created vault files requires write access
-        // to files that were not necessarily created by this web app.
-        "https://www.googleapis.com/auth/drive",
-      ],
-      accessType: "offline",
-      prompt: "consent",
+      disableDefaultScope: true,
+      scope: ["openid", "email", "profile"],
+      accessType: "online",
     },
   },
+  plugins: [{
+    id: "google-identity-only",
+    init(context) {
+      const google = context.socialProviders.find((provider) => provider.id === "google");
+      if (!google) return;
+      const createAuthorizationURL = google.createAuthorizationURL.bind(google);
+      google.createAuthorizationURL = async (options) => {
+        const url = await createAuthorizationURL(options);
+        // Better Auth 1.6 enables incremental consent by default. Keep prior Drive grants out of sign-in.
+        url.searchParams.set("include_granted_scopes", "false");
+        return url;
+      };
+    },
+  }],
   session: {
     expiresIn: 60 * 60 * 24 * 7, // 7 days
     cookieCache: {

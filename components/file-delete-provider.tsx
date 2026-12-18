@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Loader2, Trash2 } from "lucide-react";
 import { useCrypto } from "@/hooks/use-crypto";
+import { useStorageSource } from "@/hooks/use-storage-source";
 import { useFileUpload } from "@/components/file-upload-provider";
 import { useMediaPreview } from "@/components/media-preview-provider";
 import { useSelection } from "@/components/selection-provider";
@@ -15,6 +16,7 @@ import type { DriveMetaFile } from "@/types";
 export interface FileDeleteTarget {
   driveFile: DriveMetaFile;
   displayName: string;
+  sourceId?: string;
 }
 
 interface FileDeleteContextValue {
@@ -55,6 +57,7 @@ function snapshotTargets(targets: readonly FileDeleteTarget[], deletedIds: Reado
     return [{
       driveFile: { ...file },
       displayName: typeof target.displayName === "string" && target.displayName.trim() ? target.displayName : file.name,
+      sourceId: target.sourceId,
     }];
   });
 }
@@ -77,6 +80,7 @@ function cacheItemThumbnailUrl(item: unknown): string | undefined {
 
 export function FileDeleteProvider({ children }: { children: React.ReactNode }) {
   const { registerSensitiveCleanup } = useCrypto();
+  const { sourceId } = useStorageSource();
   const { uploadItems } = useFileUpload();
   const { preview, closePreview } = useMediaPreview();
   const { removeFileSelection } = useSelection();
@@ -115,7 +119,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
 
   const openRequest = useCallback((input: readonly FileDeleteTarget[]) => {
     if (requestRef.current) return [];
-    const snapshots = snapshotTargets(input, deletedIdsRef.current);
+    const snapshots = snapshotTargets(input.map((target) => ({ ...target, sourceId })), deletedIdsRef.current);
     if (!snapshots.length) return [];
     setTargetList(snapshots);
     setIsBulkRequest(snapshots.length > 1);
@@ -123,7 +127,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
     setConfirmationError(null);
     setProgress(null);
     return snapshots;
-  }, [setTargetList]);
+  }, [setTargetList, sourceId]);
 
   const requestDelete = useCallback((target: FileDeleteTarget) => {
     const [snapshot] = openRequest([target]);
@@ -219,7 +223,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
 
         setDeletingMetaFileId(metaFileId);
         try {
-          await trashMetaFile(metaFileId, target.driveFile.name, target.driveFile.modifiedTime, controller.signal);
+          await trashMetaFile(target.sourceId ?? sourceId, metaFileId, target.driveFile.name, target.driveFile.modifiedTime, controller.signal);
         } catch (error) {
           if (generation !== generationRef.current || controller.signal.aborted) break;
           failuresForBatch.push({ target, message: errorMessage(error, "Could not move this file pair to Trash.") });
@@ -267,7 +271,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
         setIsProcessing(false);
       }
     }
-  }, [closePreview, dismissDelete, isBulkRequest, isUploadActive, purgeCachedFile, removeFileSelection, setTargetList]);
+  }, [closePreview, dismissDelete, isBulkRequest, isUploadActive, purgeCachedFile, removeFileSelection, setTargetList, sourceId]);
 
   const contextValue: FileDeleteContextValue = {
     deletedMetaFileIds,

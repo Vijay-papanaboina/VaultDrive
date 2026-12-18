@@ -4,10 +4,12 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { decryptPayloadStream } from "@/lib/crypto";
 import { EncryptedPreviewCache } from "@/lib/encrypted-preview-cache";
 import { MediaCache } from "@/lib/media-cache";
-import { createDirectPayloadSource } from "@/lib/direct-payload-source";
+import type { DirectPayloadSource } from "@/lib/direct-payload-source";
+import { openStorageRead } from "@/lib/storage-read";
 import { createMp4Transmuxer, isQuotaExceededError, type Mp4Transmuxer } from "@/lib/mp4-transmuxer";
 import { openRandomAccessAgeReader, type RandomAccessAgeReader } from "@/lib/random-access-age-reader";
 import { useCrypto } from "@/hooks/use-crypto";
+import { useStorageSource } from "@/hooks/use-storage-source";
 import { MediaPreviewModal } from "@/components/media-preview-modal";
 import { useFileDownload } from "@/components/file-download-provider";
 import { getPreviewFileType, type MemoryPreviewKind } from "@/lib/preview-file-type";
@@ -187,6 +189,7 @@ function waitForUpdateEnd(source: SourceBuffer, signal: AbortSignal) {
 
 export function MediaPreviewProvider({ children }: { children: React.ReactNode }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
+  const { sourceId } = useStorageSource();
   const { downloadSettings } = useFileDownload();
   const [preview, setPreview] = useState<MediaPreviewState | null>(null);
   const [encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabledState] = useState(false);
@@ -328,6 +331,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
   }, [current, enqueueSourceOperation]);
 
   const openPreview = useCallback(async (target: MediaPreviewTarget) => {
+    const previewSourceId = sourceId;
     const session = sessionRef.current + 1;
     sessionRef.current = session;
     setPreview(null);
@@ -416,11 +420,12 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     };
     reportErrorRef.current = handleMediaError;
     setPreview(initial);
-    let sequentialPayloadSource: ReturnType<typeof createDirectPayloadSource> | null = null;
+    let sequentialPayloadSource: DirectPayloadSource | null = null;
     try {
       if (memoryKind) {
         const blob = await downloadMemoryPreview({
           identity,
+          sourceId: previewSourceId,
           metaFileId: target.metaFileId,
           mime,
           maxBytes: limitBytes,
@@ -447,7 +452,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         if (encryptedPreviewDiskCacheEnabled) {
           const candidate = new EncryptedPreviewCache();
           try {
-            await candidate.open(target.metaFileId);
+            await candidate.open(`${previewSourceId}:${target.metaFileId}`);
             if (!current(session, controller.signal)) {
               await candidate.delete();
               candidate.terminate();
@@ -462,9 +467,9 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         }
         const randomReader = await openRandomAccessAgeReader({
           identity,
-          metaFileId: target.metaFileId,
           signal: controller.signal,
           encryptedCache: encryptedPreviewCache,
+          source: openStorageRead(previewSourceId, target.metaFileId, { signal: controller.signal }),
         });
         if (!current(session, controller.signal)) {
           randomReader.close();
@@ -804,7 +809,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       if (hasOpfs) {
         const candidate = new MediaCache();
         try {
-          await candidate.open(target.metaFileId);
+          await candidate.open(`${previewSourceId}:${target.metaFileId}`);
           if (!current(session, controller.signal)) {
             await candidate.delete().catch(() => undefined);
             candidate.terminate();
@@ -878,7 +883,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       if (!current(session, controller.signal)) return;
       setPreview((state) => current(session, controller.signal) && state ? { ...state, stage: usingNative ? "buffering" : "downloading" } : state);
 
-      sequentialPayloadSource = createDirectPayloadSource(target.metaFileId, { signal: controller.signal });
+      sequentialPayloadSource = openStorageRead(previewSourceId, target.metaFileId, { signal: controller.signal });
       const response = await sequentialPayloadSource.fetch(undefined, controller.signal);
       if (!response.body) throw new Error("The direct payload response has no readable body.");
       const decrypted = await decryptPayloadStream(identity, response.body);
@@ -966,7 +971,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     } finally {
       sequentialPayloadSource?.close();
     }
-  }, [cancelTimers, clearMediaCache, current, disposeCurrent, downloadSettings, encryptedPreviewDiskCacheEnabled, enqueueAppend, getPassphrase, schedule]);
+  }, [cancelTimers, clearMediaCache, current, disposeCurrent, downloadSettings, encryptedPreviewDiskCacheEnabled, enqueueAppend, getPassphrase, schedule, sourceId]);
 
   const setMediaElement = useCallback((element: HTMLMediaElement | null) => { mediaElementRef.current = element; }, []);
   const reportMediaError = useCallback((media: HTMLMediaElement) => {

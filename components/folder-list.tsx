@@ -5,6 +5,8 @@ import Link from "next/link";
 import { Folder, FolderOpen, Search } from "lucide-react";
 import type { DriveFolder } from "@/types";
 import { cn } from "@/lib/utils";
+import { useStorageSource } from "@/hooks/use-storage-source";
+import { storageBrowsePath } from "@/lib/storage-paths";
 
 interface FolderListProps {
   folders: DriveFolder[];
@@ -12,6 +14,9 @@ interface FolderListProps {
 }
 
 export function FolderList({ folders, activeFolderId }: FolderListProps) {
+  const { sourceId } = useStorageSource();
+  const browsePath = (folderId: string, search = false) =>
+    storageBrowsePath(sourceId, folderId, search);
   const [contextMenu, setContextMenu] = useState<{
     folder: DriveFolder;
     x: number;
@@ -34,7 +39,7 @@ export function FolderList({ folders, activeFolderId }: FolderListProps) {
           return (
             <Link
               key={folder.id}
-              href={`/drive/${folder.id}`}
+              href={browsePath(folder.id)}
               id={`folder-${folder.id}`}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -96,7 +101,7 @@ export function FolderList({ folders, activeFolderId }: FolderListProps) {
               {contextMenu.folder.name}
             </div>
             <Link
-              href={`/drive/${contextMenu.folder.id}`}
+              href={browsePath(contextMenu.folder.id)}
               className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs hover:bg-white/5 text-foreground/80 hover:text-foreground transition-all cursor-pointer"
               onClick={() => setContextMenu(null)}
             >
@@ -104,7 +109,7 @@ export function FolderList({ folders, activeFolderId }: FolderListProps) {
               <span>Open Folder</span>
             </Link>
             <Link
-              href={`/drive/${contextMenu.folder.id}/search`}
+              href={browsePath(contextMenu.folder.id, true)}
               className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs hover:bg-violet-500/10 text-foreground/80 hover:text-violet-300 transition-all cursor-pointer"
               onClick={() => setContextMenu(null)}
             >
