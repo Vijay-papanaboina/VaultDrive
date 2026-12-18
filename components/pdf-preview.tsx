@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { PreviewLoading } from "./preview-loading";
 
 export function PdfPreview({ url, name, onError, onClose }: {
   url: string;
@@ -65,8 +66,8 @@ export function PdfPreview({ url, name, onError, onClose }: {
     };
   }, [name, onClose, onError, url]);
 
-  return <div className="relative h-[69dvh] min-h-56 overflow-hidden rounded-lg border border-white/10 bg-[#1c1c20]">
-    <iframe ref={frameRef} title={`PDF preview of ${name}`} className="h-full w-full border-0" sandbox="allow-scripts" referrerPolicy="no-referrer" />
-    {!ready && <div className="pointer-events-none absolute inset-0 grid place-items-center bg-[#1c1c20] text-sm text-muted-foreground" role="status">Opening PDF…</div>}
+  return <div className="relative h-full min-h-0 w-full overflow-hidden bg-[#1c1c20]">
+    <iframe ref={frameRef} title={`PDF preview of ${name}`} className="block h-full w-full border-0" sandbox="allow-scripts" referrerPolicy="no-referrer" />
+    {!ready && <div className="pointer-events-none absolute inset-0 bg-[#1c1c20]"><PreviewLoading message="Opening PDF…" /></div>}
   </div>;
 }

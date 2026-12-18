@@ -308,9 +308,13 @@ export function createMp4Transmuxer(
     }
     if (removed) {
       stream.cleanBuffers();
-      if (activeBuffer) {
-        const activeIndex = stream.buffers.indexOf(activeBuffer);
-        stream.bufferIndex = activeIndex >= 0 ? activeIndex : stream.buffers.length ? 0 : -1;
+      const activeIndex = stream.buffers.indexOf(activeBuffer);
+      if (activeIndex >= 0) {
+        stream.bufferIndex = activeIndex;
+      } else if (stream.buffers.length) {
+        stream.seek(stream.buffers[0].fileStart, true, false);
+      } else {
+        stream.bufferIndex = -1;
       }
     }
   };
@@ -446,6 +450,12 @@ export function createMp4Transmuxer(
       const buffer = copy.buffer as MP4BoxBuffer;
       buffer.fileStart = fileOffset;
       try {
+        // MP4Box treats an empty stream with index -1 as a new file and
+        // requires its next buffer to start at byte zero. After metadata
+        // discovery, an empty stream can instead mean we evicted used data.
+        if (configured && buffer.byteLength > 0 && file.stream.buffers.length === 0) {
+          file.stream.bufferIndex = 0;
+        }
         const nextOffset = file.appendBuffer(buffer);
         pruneConsumedStreamBuffers();
         return Number.isSafeInteger(nextOffset) && nextOffset >= 0 ? nextOffset : null;

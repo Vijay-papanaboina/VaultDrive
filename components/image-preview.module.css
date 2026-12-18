@@ -1,0 +1,4 @@
+.viewer > :global(.pswp) {
+  position: absolute;
+  inset: 0;
+}

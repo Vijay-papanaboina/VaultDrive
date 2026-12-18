@@ -530,7 +530,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
           await fail(error);
         };
         type FetchedMp4Range = { offset: number; bytes: Uint8Array };
-        type LoadedMp4Range = { parserNextOffset: number; endOffset: number; bytesRead: number };
+        type LoadedMp4Range = { parserNextOffset: number | null; endOffset: number; bytesRead: number };
         const fetchAt = async (offset: number, requestGeneration: number, requestBytes: number): Promise<FetchedMp4Range | null> => {
           if (requestGeneration !== generation || !current(session, controller.signal)) return null;
           if (!Number.isSafeInteger(offset) || offset < 0 || offset >= randomReader.originalSize) {
@@ -562,7 +562,6 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
             const { bytes, offset } = fetched;
             const nextOffset = transmuxer.append(bytes, offset);
             if (transmuxer.failed) throw transmuxer.failed;
-            if (nextOffset === null) throw new Error("MP4Box could not determine the next media byte range.");
             downloadedRef.current = recordFetchedRange(offset, bytes.byteLength);
             setPreview((state) => current(session, controller.signal) && requestGeneration === generation && state ? {
               ...state,
@@ -655,6 +654,10 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
               // a tail moov box. This parser-only branch follows that cursor
               // until the first media range is known.
               const nextOffset = loaded.parserNextOffset;
+              if (nextOffset === null) {
+                await reportRangeFailure(new Error("MP4Box could not determine the next media byte range."), requestGeneration);
+                return;
+              }
               if (!Number.isSafeInteger(nextOffset) || nextOffset < 0 || nextOffset > randomReader.originalSize) {
                 await reportRangeFailure(new Error("MP4Box requested an invalid follow-up media byte range."), requestGeneration);
                 return;
@@ -784,6 +787,10 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         };
         const initial = await loadAt(0, 0, mp4BootstrapBytes(randomReader.originalSize, 0));
         if (initial && generation === 0 && !startPendingSeek()) {
+          if (initial.parserNextOffset === null) {
+            await reportRangeFailure(new Error("MP4Box could not determine the next media byte range."), 0);
+            return;
+          }
           if (transmuxer.ready) {
             beginPrefetch(initial.parserNextOffset, mp4PreloadBytes(randomReader.originalSize, initial.parserNextOffset), "seek");
           } else {

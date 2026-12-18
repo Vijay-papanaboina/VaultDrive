@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type PhotoSwipe from "photoswipe";
+import styles from "./image-preview.module.css";
+import { PreviewLoading } from "./preview-loading";
 
 const SVG_MIME = "image/svg+xml";
 const MAX_PIXELS = 25_000_000;
@@ -110,12 +112,12 @@ export function ImagePreview({ url, mime, name, onError }: {
         import("photoswipe/style.css"),
       ]);
       if (signal.aborted) return;
-      viewer = new Viewer({
+      const photoSwipe = new Viewer({
         appendToEl: element,
         dataSource: [{ src: source, alt: name, ...dimensions }],
         getViewportSizeFn: () => ({ x: element.clientWidth, y: element.clientHeight }),
         initialZoomLevel: "fit",
-        wheelToZoom: true,
+        allowPanToNext: false,
         arrowPrev: false,
         arrowNext: false,
         counter: false,
@@ -129,11 +131,28 @@ export function ImagePreview({ url, mime, name, onError }: {
         closeOnVerticalDrag: false,
         showHideAnimationType: "none",
       });
-      viewer.on("loadError", () => {
+      viewer = photoSwipe;
+      photoSwipe.on("pointerDown", () => {
+        const { left, top } = element.getBoundingClientRect();
+        photoSwipe.setScrollOffset(left + window.scrollX, top + window.scrollY);
+      });
+      photoSwipe.on("wheel", (event) => {
+        event.preventDefault();
+        const slide = photoSwipe.currSlide;
+        const { clientX, clientY, deltaY, deltaMode } = event.originalEvent;
+        if (!slide?.isZoomable() || !deltaY) return;
+        // PhotoSwipe's default wheel handler takes coordinates from the window.
+        // The embedded viewer starts below the app header.
+        const { left, top } = element.getBoundingClientRect();
+        const pixels = deltaY * (deltaMode === 1 ? 25 : deltaMode === 2 ? element.clientHeight : 1);
+        const step = Math.max(-160, Math.min(160, pixels));
+        slide.zoomTo(slide.currZoomLevel * 2 ** (-step * 0.002), { x: clientX - left, y: clientY - top });
+      });
+      photoSwipe.on("loadError", () => {
         if (!signal.aborted) onError(url, "The browser could not display this image.");
       });
-      viewer.init();
-      observer = new ResizeObserver(() => viewer?.updateSize());
+      photoSwipe.init();
+      observer = new ResizeObserver(() => photoSwipe.updateSize());
       observer.observe(element);
       setReady(true);
     }
@@ -149,7 +168,7 @@ export function ImagePreview({ url, mime, name, onError }: {
     };
   }, [mime, name, onError, url]);
 
-  return <div ref={containerRef} className="relative isolate h-[65dvh] w-full overflow-hidden rounded-lg bg-black [&_.pswp]:absolute">
-    {!ready && <div className="grid h-full place-items-center text-sm text-muted-foreground">Opening image…</div>}
+  return <div ref={containerRef} className={`relative isolate h-full min-h-0 w-full overflow-hidden ${styles.viewer}`}>
+    {!ready && <PreviewLoading message="Opening image…" />}
   </div>;
 }
