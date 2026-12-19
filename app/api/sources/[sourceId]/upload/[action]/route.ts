@@ -3,12 +3,21 @@ import { StorageError } from "@/lib/storage/server/error";
 import { appOrigin, assertSameOrigin, NO_STORE, storageConnector, storageErrorResponse } from "@/lib/storage/server/request";
 
 export const runtime = "nodejs";
+export const maxDuration = 120;
 
 type Context = { params: Promise<{ sourceId: string; action: string }> };
 
-function uploadId(value: unknown): string {
-  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(value)) {
+function uploadId(value: unknown, maxLength = 256): string {
+  if (typeof value !== "string" || value.length > maxLength || !/^[A-Za-z0-9_-]+$/.test(value)) {
     throw new StorageError("Invalid upload entry.", 400);
+  }
+  return value;
+}
+
+function uploadChecksum(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9+/]{43}=$/.test(value) ||
+    Buffer.from(value, "base64").toString("base64") !== value) {
+    throw new StorageError("Invalid SHA-256 upload checksum.", 400);
   }
   return value;
 }
@@ -31,7 +40,8 @@ export async function POST(request: Request, { params }: Context) {
         throw new StorageError("Invalid opaque file ID.", 400);
       }
       return Response.json(await connector.beginMetadataUpload(
-        uploadId(data.folderId), uploadSize(data.encryptedMetaSize, 25 * 1024 * 1024), appOrigin(), data.opaqueId,
+        uploadId(data.folderId, 1380), uploadSize(data.encryptedMetaSize, 25 * 1024 * 1024), appOrigin(), data.opaqueId,
+        data.checksum === undefined ? undefined : uploadChecksum(data.checksum),
       ), { headers: NO_STORE });
     }
     if (action === "meta-complete") {
@@ -46,6 +56,14 @@ export async function POST(request: Request, { params }: Context) {
       return Response.json({ file: await connector.completeUpload(
         uploadId(data.metaFileId), uploadId(data.payloadFileId),
       ) }, { headers: NO_STORE });
+    }
+    if (action === "part" && connector.uploadPart) {
+      return Response.json(await connector.uploadPart(
+        uploadId(data.metaFileId), uploadSize(data.partNumber, 10_000), uploadChecksum(data.checksum),
+      ), { headers: NO_STORE });
+    }
+    if (action === "status" && connector.uploadStatus) {
+      return Response.json(await connector.uploadStatus(uploadId(data.metaFileId)), { headers: NO_STORE });
     }
     throw new StorageError("Unknown upload action.", 404);
   } catch (error) {

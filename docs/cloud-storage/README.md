@@ -8,7 +8,7 @@ VaultDrive should let a user connect several storage sources, see them on one da
 
 Sources now opens after identity-only sign-in. Users connect Drive through separate consent and select a My Drive root. Source-scoped API routes resolve the signed-in user's connection and dispatch to the [storage connector](../../lib/storage/server/connector.ts). Download and preview use [one encrypted read entry point](../../lib/storage-read.ts). Upload control, metadata, and folder operations share the same source routes. The browser uses the Drive transport for Range GETs and resumable PUTs.
 
-[Setup](../../README.md#getting-started) covers the shared Google OAuth client, Drive callback, credential key, and migration. Run `VAULTDRIVE_STORAGE_TEST_DATABASE_URL=<disposable-migrated-database-url> node tools/test-storage-connections.mjs` with Node.js 22.18 or later to verify auth and source isolation against PostgreSQL with mocked Google endpoints. Live Drive verification includes consent, reading files from an existing vault, and completing a new encrypted upload and direct download before adding S3.
+[Setup](../../README.md#getting-started) covers the shared Google OAuth client, Drive callback, and credential key. Apply the storage migrations in order to a disposable database, then run `VAULTDRIVE_STORAGE_TEST_DATABASE_URL=<test-database-url> node tools/test-storage-connections.mjs` with Node.js 22.18 or later. The suite uses PostgreSQL with mocked Google and AWS API responses.
 
 ## Original Drive coupling
 
@@ -18,6 +18,84 @@ Sources now opens after identity-only sign-in. Users connect Drive through separ
 | Drive routes handled folders, metadata, paired originals, uploads, and trash directly. | [Source routes](../../app/api/sources) authorize the connection before delegating to the Drive adapter. |
 | [Drive fetch helpers](../../lib/drive-client.ts), [folder listing](../../hooks/use-meta-files.ts), and [recursive search](../../hooks/use-recursive-meta-files.ts) carry Drive IDs into the UI. | Use source-scoped IDs and keep the folder browser, decrypted metadata, and search UX. |
 | [Direct payload reads](../../lib/direct-payload-source.ts) and [resumable uploads](../../lib/direct-drive-upload.ts) contain Drive-specific request rules. The [age reader](../../lib/random-access-age-reader.ts) already accepts an injected payload source. | Inject a connector-neutral encrypted byte source and a small set of upload protocol drivers. Reuse age, parallel reads, resume state, and the existing preview players. |
+
+## Amazon S3 pilot
+
+1. Apply `002_s3_sources.sql` and `003_s3_uploads.sql` after `001_storage_connections.sql`. Set `VAULTDRIVE_AWS_PRINCIPAL_ARN` to VaultDrive's AWS broker role ARN. On Vercel, VaultDrive exchanges the deployment's OIDC token for temporary broker credentials using `sts:AssumeRoleWithWebIdentity`. The broker then calls `sts:AssumeRole` with the source's External ID to access the customer role. This uses Vercel Functions and requires no AWS access keys. Other hosts can use the AWS SDK default credential provider chain. [AWS SDK credential providers](https://docs.aws.amazon.com/sdk-for-javascript/v3/developer-guide/setting-credentials-node.html)
+
+   For a production Vercel deployment:
+
+   - Enable OIDC Federation in the Vercel project settings and select the Team issuer. In the AWS account that contains the broker role, add an IAM OpenID Connect provider with URL `https://oidc.vercel.com/[TEAM_SLUG]` and the default audience `https://vercel.com/[TEAM_SLUG]`. Replace `[TEAM_SLUG]` with the slug from the Vercel team URL. [Vercel AWS OIDC setup](https://vercel.com/docs/oidc/aws)
+   - Create the broker role with this trust policy. Replace the placeholders with the AWS account ID that owns the broker role, the Vercel team slug, and the exact Vercel project name. The `sub` condition allows only this project's production deployment.
+
+     ```json
+     {
+       "Version": "2012-10-17",
+       "Statement": [{
+         "Effect": "Allow",
+         "Principal": {
+           "Federated": "arn:aws:iam::[BROKER_AWS_ACCOUNT_ID]:oidc-provider/oidc.vercel.com/[TEAM_SLUG]"
+         },
+         "Action": "sts:AssumeRoleWithWebIdentity",
+         "Condition": {
+           "StringEquals": {
+             "oidc.vercel.com/[TEAM_SLUG]:sub": "owner:[TEAM_SLUG]:project:[VERCEL_PROJECT_NAME]:environment:production",
+             "oidc.vercel.com/[TEAM_SLUG]:aud": "https://vercel.com/[TEAM_SLUG]"
+           }
+         }
+       }]
+     }
+     ```
+
+   - Attach a permissions policy to the broker role that allows `sts:AssumeRole` only on the customer role ARNs VaultDrive is allowed to connect. Enumerate those role ARNs in `Resource`; do not use a wildcard.
+
+     ```json
+     {
+       "Version": "2012-10-17",
+       "Statement": [{
+         "Effect": "Allow",
+         "Action": "sts:AssumeRole",
+         "Resource": [
+           "arn:aws:iam::[CUSTOMER_ACCOUNT_ID]:role/[CUSTOMER_ROLE_NAME]"
+         ]
+       }]
+     }
+     ```
+
+   - Set `VAULTDRIVE_AWS_PRINCIPAL_ARN` in the Vercel production environment to the broker role ARN. In the bucket owner's account, the customer role must trust this broker role and require the source's exact External ID as described in step 2.
+2. From **Sources**, select **Connect Amazon S3**. In the bucket owner's AWS account, create a customer role that trusts the workload role ARN shown in the setup page and requires the exact External ID displayed for this connection. Use `sts:ExternalId` under a `StringEquals` condition. VaultDrive verifies the caller identity and rejects trust policies that accept a missing or incorrect External ID. [AWS cross-account trust](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_common-scenarios_third-party.html)
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": { "AWS": "VAULTDRIVE_WORKLOAD_ROLE_ARN" },
+       "Action": "sts:AssumeRole",
+       "Condition": { "StringEquals": { "sts:ExternalId": "VAULTDRIVE_EXTERNAL_ID" } }
+     }]
+   }
+   ```
+
+3. Allow the customer role `s3:ListBucket` on the bucket ARN and `s3:GetObject` on the allowed object ARNs. For a vault under `vault/`, limit listing with `StringLike` on `s3:prefix` set to `vault/*` and limit reads to `arn:aws:s3:::BUCKET/vault/*`. The bucket must be owned by the same account as the customer role. Enter the bucket, its region, optional prefix, and customer role ARN, then verify the connection. [S3 prefix permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/amazon-s3-policy-keys.html)
+4. For uploads, add `s3:PutObject`, `s3:ListMultipartUploadParts`, and `s3:AbortMultipartUpload` on the same permitted object ARNs. Select **Allow uploads** during setup, or open **Upload settings** on an existing S3 source. VaultDrive verifies the write permissions by creating, listing, and aborting an empty multipart upload. [S3 multipart permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html#multipart-upload-and-permissions)
+5. Configure bucket CORS for direct browser previews, downloads, and uploads. The setup page provides copyable IAM and CORS JSON and equivalent AWS CLI commands. Substitute the exact VaultDrive origin, including the port for local development. Read-only sources only require `GET` and its headers. [S3 CORS configuration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManageCorsUsing.html)
+
+   ```json
+   [
+     {
+       "AllowedOrigins": ["https://vaultdrive.example.com"],
+       "AllowedMethods": ["GET", "PUT"],
+       "AllowedHeaders": ["Range", "If-Match", "X-Amz-Expected-Bucket-Owner", "X-Amz-Checksum-Sha256"],
+       "ExposeHeaders": ["Content-Range", "Content-Length"],
+       "MaxAgeSeconds": 300
+     }
+   ]
+   ```
+
+The pilot uses the existing VaultDrive pair layout, such as `folder/42.meta` and `folder/42`. Use S3-managed encryption (SSE-S3). The server signs reads against the object ETag and signs upload parts against their SHA-256 checksum and length. VaultDrive completes the encrypted payload before publishing its sidecar, and S3 rejects overwrites. The browser can resume an upload in the current unlocked session, up to 10,000 parts of 8 MiB each.
+
+Configure an S3 lifecycle rule to abort incomplete multipart uploads under the vault prefix. A failed sidecar commit can leave a completed encrypted payload without its sidecar. Resume the upload to publish the sidecar, or remove the orphan through AWS once the upload is abandoned. The VaultDrive role only needs to abort multipart uploads. Live cross-account IAM and browser CORS verification are required before rollout. [S3 multipart lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
 
 ## How users connect
 
@@ -111,7 +189,7 @@ For hosted deployments, provision separate production and test workload principa
 ## Implementation order and release gates
 
 1. **Manual Drive and shared storage.** Separate identity-only sign-in from storage consent, add the Sources dashboard, and implement the manual Drive connector first. Add the connection model, server registry, shared entry points, and source-scoped routes around the existing Drive implementations. Verify that fresh login requests no Drive permissions, users who cancel consent remain signed in, existing users connect explicitly, and their original vault still unlocks after reconnecting. Run parity tests for existing folders, nested search, metadata edits, preview, upload, download, and trash. Verify that the same Drive file works through both the shared download and preview entry points.
-2. **S3 pilot.** Deliver the role setup wizard, browser range reads, and the shared dashboard. Enable multipart writes after idempotent finalization, CORS, and cleanup pass in a real cross-account bucket. Keep the S3 connector behind a per-source release flag during the pilot.
+2. **S3 pilot.** Use the role setup form, browser range reads, and shared dashboard. Enable multipart uploads per source after its role passes the upload permission check. Verify CORS, resume, finalization, and cleanup against a real cross-account bucket before rollout.
 3. **GCS and Azure Blob.** Reuse the same contract and UI. Exercise real GCS signed reads and resumable recovery. Validate Azure customer-tenant consent, container-scoped access, user delegation SAS renewal, block upload, and conditional staging promotion in a different tenant. Enable each capability independently once tested.
 4. **Recovery and general availability.** Add object-storage trash/restore and operational alerts. Publish admin guides for setup, egress and storage costs, revocation, abandoned uploads, and incident response. Source flags should disable a connector without deleting its records or customer objects.
 

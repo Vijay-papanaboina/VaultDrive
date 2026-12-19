@@ -1,13 +1,13 @@
 # Encrypted GDrive
 
-A secure, client-side encryption frontend for Google Drive. This project provides a Google Drive-like web interface where your files are stored on Google Drive, but their metadata and contents are fully end-to-end encrypted using `age-encryption`.
+VaultDrive is a client-side encrypted file browser for Google Drive and Amazon S3. File contents and metadata are end-to-end encrypted using `age-encryption`.
 
-All sensitive cryptographic operations, including passphrase-derived key creation and data decryption, occur strictly client-side in the browser. Original encrypted payload downloads and resumable upload data move directly between the browser and Google Drive. The Next.js backend handles authentication, small control requests, and bounded metadata operations. It never sees your unencrypted data or encryption key.
+All sensitive cryptographic operations, including passphrase-derived key creation and data decryption, occur strictly client-side in the browser. Original encrypted payload downloads and resumable upload data move directly between the browser and the connected storage provider. The Next.js backend handles authentication, small control requests, and bounded metadata operations. It never sees your unencrypted data or encryption key.
 
 ## Core Features
 
-- **Google Drive Storage Backend**: Sign in to VaultDrive, then connect Google Drive from Sources and choose an existing vault folder or My Drive.
-- **End-to-End Encryption**: Files and their metadata (stored as `.meta` zip archives in Google Drive) are encrypted using `age-encryption`. The passphrase you provide never leaves your browser; it derives an in-memory X25519 identity key.
+- **Storage Sources**: Connect a Google Drive folder or a private Amazon S3 bucket from Sources. S3 uploads are enabled per connection.
+- **End-to-End Encryption**: Files and their metadata (stored as encrypted `.meta` ZIP archives) are encrypted using `age-encryption`. The passphrase you provide never leaves your browser; it derives an in-memory X25519 identity key.
 - **Passphrase Gating**: A secure modal blocks access until a passphrase is entered. The passphrase derives an in-memory age identity; it is not pre-validated, and incorrect-key errors surface when metadata or payloads are decrypted.
 - **Global, Local, and Recursive Search**:
   - **In-Folder Search**: Real-time filtering within the current directory with space-insensitive matching.
@@ -18,10 +18,10 @@ All sensitive cryptographic operations, including passphrase-derived key creatio
   - Local search and sort use a dedicated browser worker so large decrypted folders stay responsive during reordering and filtering, with search inputs debounced (350ms) to avoid redundant computations.
   - File grids utilize a paginated layout (32 items per page) with responsive pagination controls to avoid DOM overload and ensure rapid rendering.
 - **Rclone Selection & Export**: Select specific files to export an ID list and fetch your raw encrypted data from Google Drive using Rclone command-line utilities.
-- **Browser Downloads**: From the selection toolbar, choose between exporting `files.txt` or fetching encrypted payloads directly from Google Drive, decrypting, and saving the selected originals in the browser. Individual and selected-file downloads share configurable limits, defaulting to three active files and four ordered range requests per file, with per-file pause and resume controls. Paused files retain their progress and free a slot for waiting downloads. Recoverable read interruptions can Continue from the committed offset; write or integrity failures require discard and restart. A short-lived, read-only Google token is held only in the download source's memory.
-- **Streaming Media Preview**: MP4 previews fetch encrypted ranges directly from Google Drive and decrypt authenticated age records into MP4Box/MSE. Optional disk caching stores encrypted MP4 ranges; the normal MP4 path does not write plaintext to disk. Native/fallback formats use a direct encrypted stream and temporary plaintext browser storage where needed. Unsupported formats fall back to Download.
+- **Browser Downloads**: From the selection toolbar, choose between exporting `files.txt` or fetching encrypted payloads directly from the connected provider, decrypting, and saving the selected originals in the browser. Individual and selected-file downloads share configurable limits, defaulting to three active files and four ordered range requests per file, with per-file pause and resume controls. Paused files retain their progress and free a slot for waiting downloads. Recoverable read interruptions can Continue from the committed offset; write or integrity failures require discard and restart. Drive uses a short-lived read-only token. S3 uses a presigned GET bound to the object revision and bucket owner. The browser holds these capabilities in memory.
+- **Streaming Media Preview**: MP4 previews fetch encrypted ranges directly from the connected provider and decrypt authenticated age records into MP4Box/MSE. Optional disk caching stores encrypted MP4 ranges; the normal MP4 path does not write plaintext to disk. Native/fallback formats use a direct encrypted stream and temporary plaintext browser storage where needed. Unsupported formats fall back to Download.
 - **Image, Audio, and PDF Previews**: The browser downloads and decrypts the full file in memory before opening PhotoSwipe, native audio controls, or the self-hosted PDF.js viewer. Set preview size limits in Download and preview settings. The defaults are 25 MiB for images, 100 MiB for audio, and 50 MiB for PDFs.
-- **Direct Encrypted Uploads**: Original payload and `.meta` ciphertext are uploaded directly to Google Drive resumable sessions. The browser sends no write bearer token; the server creates sessions and verifies metadata completion through small JSON control requests. Retry sessions live only in memory and are cleared by reload, reopening, or vault lock.
+- **Direct Encrypted Uploads**: The browser sends encrypted payloads and metadata directly to Drive resumable sessions or S3 multipart sessions. The server sets up and verifies these uploads through small JSON control requests. Retry sessions live only in memory and are cleared by reload, reopening, or vault lock.
 - **Encrypted Metadata Editing**: Edit the fields stored in `details.json` or the thumbnail. A separate confirmed Trash action moves the verified pair to Google Drive Trash, including from a multi-selection.
 - **Modern UI/UX**: Built with Tailwind CSS v4 and Base UI, featuring custom scrollbars, micro-animations, and a highly polished dark mode.
 
@@ -32,13 +32,13 @@ All sensitive cryptographic operations, including passphrase-derived key creatio
 - **Styling**: [Tailwind CSS v4](https://tailwindcss.com/)
 - **Components**: [Base UI](https://base-ui.com/) & custom themed components
 - **Authentication**: [Better Auth](https://better-auth.com/) using Google OAuth and PostgreSQL through a standard `pg` pool
-- **Storage**: [Google Drive API (v3)](https://developers.google.com/drive/api/v3/reference)
+- **Storage**: [Google Drive API (v3)](https://developers.google.com/drive/api/v3/reference), [Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html)
 - **Encryption**: [`age-encryption`](https://github.com/FiloSottile/age) & [`fflate`](https://github.com/101arrowz/fflate)
 - **Search**: [`Fuse.js`](https://fusejs.io/)
 
 ## Documentation
 
-For an in-depth look at how the system maintains zero-knowledge privacy while interacting with Google Drive:
+For an in-depth look at how the system maintains zero-knowledge privacy while interacting with connected storage:
 
 1. [Architecture & Decryption Flow](./docs/architecture.md) - Learn about session setup, direct encrypted data transfers, client-side decryption, the shared browser shell, and recursive search.
 2. [Routes & Components](./docs/routes.md) - Understand the Next.js API endpoints, shared view components, and page-specific wiring.
@@ -87,4 +87,8 @@ Use Node.js 22.18 or newer for the app and local preview tests.
 
 5. Open [http://localhost:3000](http://localhost:3000) to sign in. From Sources choose **Connect Google Drive**, authorize the connection, and pick an existing VaultDrive folder or My Drive. Existing files stay in Drive and use the same VaultDrive passphrase.
 
-Deploy the frontend and backend together. In browser network tools, original payload GETs, preview Range requests, and upload chunk PUTs should target Google Drive. Session setup, metadata completion, and other control requests should target `/api/sources/{sourceId}/...`. See the [cloud storage plan](./docs/cloud-storage/README.md) for the connector architecture.
+Deploy the frontend and backend together. In browser network tools, original payload GETs, preview Range requests, and upload chunk PUTs should target the connected provider. Session setup, metadata completion, and other control requests should target `/api/sources/{sourceId}/...`. See the [cloud storage plan](./docs/cloud-storage/README.md) for the connector architecture.
+
+### Amazon S3 pilot
+
+VaultDrive can browse, preview, and download encrypted files from a private general purpose S3 bucket. To upload encrypted files, enable **Allow uploads** for the source after granting the role multipart permissions. Apply `migrations/002_s3_sources.sql` and `migrations/003_s3_uploads.sql` in order. See [Amazon S3 setup](./docs/cloud-storage/README.md#amazon-s3-pilot) for IAM, bucket CORS, and connection steps.

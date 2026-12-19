@@ -11,6 +11,7 @@ import { FileDeleteProvider } from "@/components/file-delete-provider";
 import { StorageSourceProvider } from "@/hooks/use-storage-source";
 import { auth } from "@/lib/auth";
 import { requireActiveSource } from "@/lib/storage/server/connections";
+import { getS3Settings } from "@/lib/storage/server/s3-connections";
 
 export const metadata: Metadata = {
   title: "VaultDrive: Storage Source",
@@ -29,9 +30,19 @@ export default async function BrowseLayout({ children, params }: BrowseLayoutPro
 
   const source = await requireActiveSource(session.user.id, sourceId);
   if (!source) redirect("/sources");
+  const s3Settings = source.provider === "s3"
+    ? await getS3Settings(session.user.id, source.id)
+    : null;
 
   return (
-    <StorageSourceProvider key={source.id} sourceId={source.id} label={source.label}>
+    <StorageSourceProvider
+      key={source.id}
+      sourceId={source.id}
+      label={source.label}
+      provider={source.provider}
+      readOnly={source.provider === "s3"}
+      canUpload={source.provider === "google-drive" || Boolean(s3Settings?.allowUploads)}
+    >
       <SelectionProvider>
         <FileDownloadProvider>
           <FileUploadProvider>

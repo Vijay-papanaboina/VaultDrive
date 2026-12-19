@@ -88,7 +88,7 @@ export class MediaCache {
   }
 
   async open(key: string) {
-    const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeKey = key.slice(0, 128).replace(/[^a-zA-Z0-9_-]/g, "_");
     const cacheKey = `${safeKey}-${crypto.randomUUID()}`;
     if (this.key || this.ownsKey) throw new Error("Media cache is already open");
     this.bytes = 0;

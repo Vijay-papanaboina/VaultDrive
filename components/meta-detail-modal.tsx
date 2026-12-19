@@ -116,7 +116,7 @@ function MetaDetailContent({
   onSaved?: (meta: DecryptedMeta) => void;
 }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
-  const { sourceId } = useStorageSource();
+  const { sourceId, readOnly } = useStorageSource();
   const { deletedMetaFileIds } = useFileDelete();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -203,6 +203,7 @@ function MetaDetailContent({
   }
 
   function startEditing() {
+    if (readOnly) return;
     setSavedMessage(null);
     setSaveError(null);
     setIsEditing(true);
@@ -224,6 +225,7 @@ function MetaDetailContent({
   }
 
   async function saveChanges() {
+    if (readOnly) return;
     const generation = operationGenerationRef.current;
     const identity = getPassphrase();
     if (!identity) {
@@ -322,6 +324,7 @@ function MetaDetailContent({
   const previewSize = details.extra?.size_bytes !== undefined
     ? Number(details.extra.size_bytes)
     : previewType?.kind === "video" ? Number(driveFile.size) : undefined;
+  const showEditor = isEditing && !readOnly;
   return (
     <div className="flex max-h-[95vh] w-full flex-col md:h-[75vh] md:flex-row">
       <div className="relative flex min-h-[260px] flex-1 items-center justify-center bg-black/95 p-4 md:min-h-0">
@@ -352,19 +355,19 @@ function MetaDetailContent({
       <div className="flex w-full shrink-0 flex-col gap-4 overflow-y-auto border-t border-white/8 bg-background p-6 md:w-[420px] md:border-l md:border-t-0">
         <DialogHeader>
           <DialogTitle className="break-all font-mono text-base">
-            {isEditing ? "Edit encrypted metadata" : originalFileName}
+            {showEditor ? "Edit encrypted metadata" : originalFileName}
           </DialogTitle>
-          {!isEditing && details.name !== originalFileName && (
+          {!showEditor && details.name !== originalFileName && (
             <DialogDescription className="break-all">{details.name}</DialogDescription>
           )}
-          {isEditing && (
+          {showEditor && (
             <DialogDescription>
               Only the encrypted metadata archive will be changed.
             </DialogDescription>
           )}
         </DialogHeader>
 
-        {!isEditing ? (
+        {!showEditor ? (
           <>
             <div className="flex flex-wrap gap-2">
               {previewType && <MediaPreviewButton target={{ metaFileId: driveFile.id, displayName: details.name || originalFileName, originalFileName, mimeType: previewType.mime, expectedSize: previewSize }} showLabel className="flex-1 justify-center" />}
@@ -380,15 +383,17 @@ function MetaDetailContent({
                 showLabel
                 className="flex-1 justify-center border-emerald-500/25 bg-emerald-600/15 text-emerald-200 hover:border-emerald-400/60 hover:bg-emerald-600/30"
               />
-              <Button
-                id="meta-modal-edit"
-                variant="outline"
-                className="gap-2 border-violet-500/30 text-violet-200 hover:bg-violet-500/10"
-                onClick={startEditing}
-              >
-                <Pencil className="h-3.5 w-3.5" />
-                Edit
-              </Button>
+              {!readOnly && (
+                <Button
+                  id="meta-modal-edit"
+                  variant="outline"
+                  className="gap-2 border-violet-500/30 text-violet-200 hover:bg-violet-500/10"
+                  onClick={startEditing}
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  Edit
+                </Button>
+              )}
               <FileDeleteButton
                 target={{ driveFile, displayName: details.name || originalFileName }}
                 showLabel

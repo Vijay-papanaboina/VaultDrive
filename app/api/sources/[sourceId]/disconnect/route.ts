@@ -7,9 +7,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
     assertSameOrigin(request);
     const { user } = await requireStorageSession(request.headers);
     const { sourceId } = await params;
-    if (await getOwnedSource(user.id, sourceId)) {
+    const source = await getOwnedSource(user.id, sourceId);
+    if (source) {
       await removeStorageSource(user.id, sourceId);
-      forgetDriveToken(sourceId);
+      if (source.provider === "s3") {
+        const { forgetS3Access } = await import("@/lib/storage/server/s3-access");
+        forgetS3Access(source.id);
+      } else {
+        forgetDriveToken(source.id);
+      }
     }
     return new Response(null, {
       status: 303,

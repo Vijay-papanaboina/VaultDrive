@@ -20,6 +20,13 @@ import {
   DRIVE_UPLOAD_CHUNK_BYTES,
   validateDriveUploadSessionUrl,
 } from "@/lib/direct-drive-upload";
+import {
+  directS3Upload,
+  MAX_S3_PART_BYTES,
+  MIN_S3_PART_BYTES,
+  sha256Base64,
+  validateS3UploadUrl,
+} from "@/lib/direct-s3-upload";
 
 const FINALIZATION_ATTEMPTS = 3;
 
@@ -39,22 +46,35 @@ export interface UploadItem {
   resumable?: boolean;
 }
 
-interface UploadSession {
+interface UploadSessionBase {
   id: string;
   sourceId: string;
   folderId: string;
   filename: string;
   descriptor: PayloadDescriptor;
-  sessionUrl: string;
   metaFileId: string;
   payloadFileId: string;
   encryptedSize: number;
   bytesUploaded: number;
   context: string;
+}
+
+interface DriveUploadSession extends UploadSessionBase {
+  transport: "drive";
+  sessionUrl: string;
   // Absent means a session made by an older client, whose payload still needs
   // the server-side .uploading -> final-name transition.
   finalizationRequired?: boolean;
 }
+
+interface S3UploadSession extends UploadSessionBase {
+  transport: "s3";
+  bucketOwner: string;
+  partSize: number;
+  finalizationRequired: true;
+}
+
+type UploadSession = DriveUploadSession | S3UploadSession;
 
 interface NewUpload {
   folderId: string;
@@ -123,10 +143,13 @@ function isNetworkFetchError(error: unknown): error is TypeError {
   return error instanceof TypeError && /failed to fetch|network(?:error| request failed)?|load failed/i.test(error.message);
 }
 
-function uploadErrorMessage(error: unknown, finalizing = false): string {
+function uploadErrorMessage(error: unknown, finalizing = false, transport: "drive" | "s3" = "drive"): string {
   if (error instanceof DOMException && error.name === "AbortError") return "Upload paused.";
   if (isNetworkFetchError(error)) {
     if (finalizing) {
+      if (transport === "s3") {
+        return "VaultDrive could not reach the finalization service. Your encrypted payload is already in Amazon S3; click Resume upload to retry finalization.";
+      }
       return "VaultDrive could not reach the finalization service. Your encrypted payload is already in Drive; click Resume upload to retry finalization.";
     }
     return "Connection lost. Check your internet connection and retry the upload.";
@@ -152,6 +175,31 @@ async function finalizeLegacyPayload(sourceId: string, metaFileId: string, paylo
       if (!isNetworkFetchError(error) || attempt === FINALIZATION_ATTEMPTS - 1) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
     }
+  }
+}
+
+async function finalizeS3Payload(
+  sourceId: string,
+  metaFileId: string,
+  payloadFileId: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(storageApiPath(sourceId, "upload/complete"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ metaFileId, payloadFileId }),
+    signal,
+  });
+  if (!response.ok) throw new Error(await responseMessage(response));
+}
+
+class S3UploadHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Amazon S3 rejected the encrypted upload part (HTTP ${status}).`);
+  }
+
+  get retryable(): boolean {
+    return [403, 408, 429, 500, 502, 503, 504].includes(this.status);
   }
 }
 
@@ -183,9 +231,24 @@ async function uploadEncryptedMeta(sessionUrl: string, encryptedMeta: Uint8Array
   }
 }
 
+async function uploadEncryptedMetaS3(
+  sessionUrl: string,
+  encryptedMeta: Uint8Array,
+  checksum: string,
+  bucketOwner: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const response = await directS3Upload(sessionUrl, encryptedMeta, checksum, bucketOwner, signal);
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`Amazon S3 rejected encrypted metadata (HTTP ${response.status}).`);
+  }
+  await response.body?.cancel().catch(() => undefined);
+}
+
 export function FileUploadProvider({ children }: { children: React.ReactNode }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
-  const { sourceId } = useStorageSource();
+  const { sourceId, provider } = useStorageSource();
   const [uploadItems, setUploadItemsState] = useState<Record<string, UploadItem>>({});
   const uploadItemsRef = useRef<Record<string, UploadItem>>({});
   const setUploadItems = useCallback((update: Record<string, UploadItem> | ((previous: Record<string, UploadItem>) => Record<string, UploadItem>)) => {
@@ -297,14 +360,16 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       ensureCurrent();
-      const acceptReplacementSessionUrl = async (response: Response) => {
+      const acceptReplacementSessionUrl = (response: Response) => {
+        if (state.transport !== "drive") throw new UploadProtocolError("Drive upload state is invalid.");
         const replacement = replacementSessionUrl(response);
         if (!replacement || replacement === state.sessionUrl) return;
         state.sessionUrl = replacement;
         sessionsRef.current[id] = state;
       };
 
-      const queryStatus = async () => {
+      const queryDriveStatus = async () => {
+        if (state.transport !== "drive") throw new UploadProtocolError("Drive upload state is invalid.");
         const response = await directResumableUpload(
           state.sessionUrl,
           `bytes */${state.encryptedSize}`,
@@ -322,8 +387,86 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         return { complete: false, offset };
       };
 
+      const queryS3Status = async () => {
+        if (state.transport !== "s3") throw new UploadProtocolError("Amazon S3 upload state is invalid.");
+        const response = await fetch(storageApiPath(state.sourceId, "upload/status"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ metaFileId: state.metaFileId }),
+          signal: requestSignal,
+        });
+        if (!response.ok) throw new Error(await responseMessage(response));
+        const result = await response.json() as { offset?: unknown };
+        if (typeof result.offset !== "number" || !Number.isSafeInteger(result.offset) || result.offset < 0 || result.offset > state.encryptedSize) {
+          throw new UploadProtocolError("Amazon S3 returned an invalid upload offset.");
+        }
+        const offset = result.offset;
+        if (offset !== state.encryptedSize && offset % state.partSize !== 0) {
+          throw new UploadProtocolError("Amazon S3 confirmed an unexpected multipart offset.");
+        }
+        return { complete: offset === state.encryptedSize, offset };
+      };
+
+      const queryStatus = () => state.transport === "s3" ? queryS3Status() : queryDriveStatus();
+
+      const uploadS3Part = async (chunk: Uint8Array, chunkStart: number): Promise<number> => {
+        if (state.transport !== "s3") throw new UploadProtocolError("Amazon S3 upload state is invalid.");
+        if (chunkStart % state.partSize !== 0) throw new UploadProtocolError("Amazon S3 resumed outside a multipart boundary.");
+        const partNumber = chunkStart / state.partSize + 1;
+        if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+          throw new Error("This file requires too many Amazon S3 upload parts.");
+        }
+        const checksum = await sha256Base64(chunk);
+        let attempts = 0;
+        while (true) {
+          ensureCurrent();
+          updateItem(id, { stage: attempts ? "retrying" : "uploading", bytesUploaded: chunkStart });
+          try {
+            const signedResponse = await fetch(storageApiPath(state.sourceId, "upload/part"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ metaFileId: state.metaFileId, partNumber, checksum }),
+              signal: requestSignal,
+            });
+            ensureCurrent();
+            if (!signedResponse.ok) throw new Error(await responseMessage(signedResponse));
+            const signed = await signedResponse.json() as { url?: unknown; bucketOwner?: unknown };
+            if (signed.bucketOwner !== state.bucketOwner) {
+              throw new UploadProtocolError("Amazon S3 returned an unexpected bucket owner.");
+            }
+            const response = await directS3Upload(
+              signed.url,
+              chunk,
+              checksum,
+              state.bucketOwner,
+              requestSignal,
+            );
+            ensureCurrent();
+            if (response.status !== 200) {
+              await response.body?.cancel().catch(() => undefined);
+              throw new S3UploadHttpError(response.status);
+            }
+            await response.body?.cancel().catch(() => undefined);
+            return chunkStart + chunk.byteLength;
+          } catch (error) {
+            if (controller.signal.aborted || parentSignal?.aborted) throw error;
+            if (error instanceof UploadProtocolError) throw error;
+            if (error instanceof S3UploadHttpError && !error.retryable) throw error;
+            if (!(error instanceof S3UploadHttpError) && !isNetworkFetchError(error)) throw error;
+            if (attempts++ >= 3) throw error;
+            const remoteStatus = await queryS3Status();
+            ensureCurrent();
+            if (remoteStatus.offset === chunkStart + chunk.byteLength) return remoteStatus.offset;
+            if (remoteStatus.offset !== chunkStart) {
+              throw new UploadProtocolError("Amazon S3 resumed outside the current encrypted part.");
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1000 * attempts));
+          }
+        }
+      };
+
       let offset = state.bytesUploaded;
-      if (offset < state.encryptedSize) {
+      if (state.transport === "s3" || offset < state.encryptedSize) {
         if (offset > 0) updateItem(id, { stage: "retrying", error: undefined });
         const status = await queryStatus();
         ensureCurrent();
@@ -334,6 +477,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         updateItem(id, { stage: "encrypting", bytesUploaded: offset, error: undefined });
 
         if (!status.complete) {
+          const chunkSize = state.transport === "s3" ? state.partSize : DRIVE_UPLOAD_CHUNK_BYTES;
           const encrypted = createResumableEncryptedPayloadStream(file, payloadName, context, offset);
           const encryptedReader = encrypted.getReader();
           reader = encryptedReader;
@@ -347,12 +491,12 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
               size = carried.byteLength;
               carried = new Uint8Array(0);
             }
-            while (size < DRIVE_UPLOAD_CHUNK_BYTES) {
+            while (size < chunkSize) {
               const { done, value } = await encryptedReader.read();
               ensureCurrent();
               if (done) break;
               if (!value?.byteLength) continue;
-              const needed = DRIVE_UPLOAD_CHUNK_BYTES - size;
+              const needed = chunkSize - size;
               if (value.byteLength > needed) {
                 parts.push(value.subarray(0, needed));
                 carried = value.subarray(needed);
@@ -370,6 +514,14 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
             ensureCurrent();
             if (!chunk) break;
             const chunkStart = offset;
+            if (state.transport === "s3") {
+              offset = await uploadS3Part(chunk, chunkStart);
+              ensureCurrent();
+              state.bytesUploaded = offset;
+              sessionsRef.current[id] = state;
+              updateItem(id, { bytesUploaded: offset, stage: "encrypting" });
+              continue;
+            }
             let sentFrom = 0;
             let attempts = 0;
             while (sentFrom < chunk.byteLength) {
@@ -428,8 +580,16 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         reader.releaseLock();
         reader = undefined;
       }
-      if (offset !== state.encryptedSize) throw new Error("Encrypted stream ended before Drive received all bytes.");
-      if (state.finalizationRequired !== false) {
+      if (offset !== state.encryptedSize) {
+        throw new Error(state.transport === "s3"
+          ? "Encrypted stream ended before Amazon S3 received all bytes."
+          : "Encrypted stream ended before Drive received all bytes.");
+      }
+      if (state.transport === "s3") {
+        updateItem(id, { stage: "finalizing", bytesUploaded: offset, error: undefined });
+        await finalizeS3Payload(state.sourceId, state.metaFileId, state.payloadFileId, requestSignal);
+        ensureCurrent();
+      } else if (state.finalizationRequired !== false) {
         updateItem(id, { stage: "finalizing", bytesUploaded: offset, error: undefined });
         await finalizeLegacyPayload(state.sourceId, state.metaFileId, state.payloadFileId);
         ensureCurrent();
@@ -439,7 +599,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       remoteTargetsRef.current.delete(id);
       updateItem(id, { stage: "complete", bytesUploaded: offset, resumable: false });
     } catch (error) {
-      const message = uploadErrorMessage(error, state.bytesUploaded >= state.encryptedSize);
+      const message = uploadErrorMessage(error, state.bytesUploaded >= state.encryptedSize, state.transport);
       const aborted = controller.signal.aborted || parentSignal?.aborted === true;
       if (generation === sensitiveGenerationRef.current) {
         updateItem(id, { stage: aborted ? "paused" : "failed", error: aborted ? "Upload paused." : message, resumable: true });
@@ -495,25 +655,53 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       updateItem(id, { stage: "meta", encryptedSize });
       const encryptedMeta = await encryptMetaZip(identity, { details: input.details, thumbnailBytes: input.thumbnailBytes, thumbnailFilename: input.thumbnailFilename });
       ensureCurrent();
+      const metadataChecksum = provider === "s3" ? await sha256Base64(encryptedMeta) : undefined;
+      ensureCurrent();
       const metaResponse = await fetch(storageApiPath(sourceId, "upload/meta"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ folderId: input.folderId, encryptedMetaSize: encryptedMeta.byteLength, opaqueId: input.opaqueId }),
+        body: JSON.stringify({
+          folderId: input.folderId,
+          encryptedMetaSize: encryptedMeta.byteLength,
+          opaqueId: input.opaqueId,
+          ...(metadataChecksum ? { checksum: metadataChecksum } : {}),
+        }),
         signal: setupController.signal,
       });
       ensureCurrent();
       if (!metaResponse.ok) throw new Error(await responseMessage(metaResponse));
-      const meta = await metaResponse.json() as { metaFile?: { id?: unknown }; sessionUrl?: unknown };
-      if (typeof meta.metaFile?.id !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(meta.metaFile.id)) {
-        throw new Error("Drive returned an invalid metadata upload session.");
+      const meta = await metaResponse.json() as {
+        metaFile?: { id?: unknown };
+        sessionUrl?: unknown;
+        transport?: unknown;
+        bucketOwner?: unknown;
+      };
+      const fileIdPattern = provider === "s3" ? /^[A-Za-z0-9_-]{1,1380}$/ : /^[A-Za-z0-9_-]{1,256}$/;
+      if (typeof meta.metaFile?.id !== "string" || !fileIdPattern.test(meta.metaFile.id)) {
+        throw new Error(provider === "s3" ? "Amazon S3 returned an invalid metadata upload session." : "Drive returned an invalid metadata upload session.");
+      }
+      if ((provider === "s3") !== (meta.transport === "s3")) {
+        throw new Error("The storage provider returned an unexpected metadata upload transport.");
       }
       createdMetaFileId = meta.metaFile.id;
       const remoteTarget = { sourceId, metaFileId: createdMetaFileId };
       remoteTargetsRef.current.set(id, remoteTarget);
       updateItem(id, { stage: "meta", metaFileId: createdMetaFileId });
-      if (typeof meta.sessionUrl !== "string") throw new Error("Drive returned an invalid metadata upload session.");
-      const metaSessionUrl = validateDriveUploadSessionUrl(meta.sessionUrl);
-      await uploadEncryptedMeta(metaSessionUrl, encryptedMeta, setupController.signal);
+      if (provider === "s3") {
+        if (!metadataChecksum || typeof meta.sessionUrl !== "string" || typeof meta.bucketOwner !== "string") {
+          throw new Error("Amazon S3 returned an invalid metadata upload session.");
+        }
+        await uploadEncryptedMetaS3(
+          validateS3UploadUrl(meta.sessionUrl),
+          encryptedMeta,
+          metadataChecksum,
+          meta.bucketOwner,
+          setupController.signal,
+        );
+      } else {
+        if (typeof meta.sessionUrl !== "string") throw new Error("Drive returned an invalid metadata upload session.");
+        await uploadEncryptedMeta(validateDriveUploadSessionUrl(meta.sessionUrl), encryptedMeta, setupController.signal);
+      }
       ensureCurrent();
 
       const metaCompleteResponse = await fetch(storageApiPath(sourceId, "upload/meta-complete"), {
@@ -528,19 +716,49 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       const sessionResponse = await fetch(storageApiPath(sourceId, "upload/session"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metaFileId: createdMetaFileId, encryptedSize }), signal: setupController.signal });
       ensureCurrent();
       if (!sessionResponse.ok) throw new Error(await responseMessage(sessionResponse));
-      const session = await sessionResponse.json() as { payloadFileId: string; sessionUrl: string; finalizationRequired?: boolean };
-      if (typeof session.payloadFileId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(session.payloadFileId)) {
-        throw new Error("Drive returned an invalid payload upload session.");
+      const session = await sessionResponse.json() as {
+        transport?: unknown;
+        payloadFileId?: unknown;
+        sessionUrl?: unknown;
+        partSize?: unknown;
+        finalizationRequired?: unknown;
+      };
+      if ((provider === "s3") !== (session.transport === "s3")) {
+        throw new Error("The storage provider returned an unexpected payload upload transport.");
+      }
+      if (typeof session.payloadFileId !== "string" || !fileIdPattern.test(session.payloadFileId)) {
+        throw new Error(provider === "s3" ? "Amazon S3 returned an invalid payload upload session." : "Drive returned an invalid payload upload session.");
       }
       createdPayloadFileId = session.payloadFileId;
       remoteTargetsRef.current.set(id, { sourceId, metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
       updateItem(id, { metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
-      const sessionUrl = validateDriveUploadSessionUrl(session.sessionUrl);
-      const state: UploadSession = {
-        id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor, sessionUrl,
-        metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
-        context: await sealUploadContext(identity, context), finalizationRequired: session.finalizationRequired,
-      };
+      const sealedContext = await sealUploadContext(identity, context);
+      let state: UploadSession;
+      if (provider === "s3") {
+        if (
+          typeof meta.bucketOwner !== "string" || !/^\d{12}$/.test(meta.bucketOwner) ||
+          typeof session.partSize !== "number" || !Number.isSafeInteger(session.partSize) ||
+          session.partSize < MIN_S3_PART_BYTES || session.partSize > MAX_S3_PART_BYTES ||
+          Math.ceil(encryptedSize / session.partSize) > 10_000 || session.finalizationRequired !== true
+        ) {
+          throw new Error("Amazon S3 returned an invalid multipart upload session.");
+        }
+        state = {
+          id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor,
+          transport: "s3", bucketOwner: meta.bucketOwner, partSize: session.partSize,
+          metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
+          context: sealedContext, finalizationRequired: true,
+        };
+      } else {
+        if (typeof session.sessionUrl !== "string") throw new Error("Drive returned an invalid payload upload session.");
+        state = {
+          id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor,
+          transport: "drive", sessionUrl: validateDriveUploadSessionUrl(session.sessionUrl),
+          metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
+          context: sealedContext,
+          finalizationRequired: typeof session.finalizationRequired === "boolean" ? session.finalizationRequired : undefined,
+        };
+      }
       ensureCurrent();
       sessionsRef.current[id] = state;
       sessionReady = true;
@@ -596,7 +814,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
       if (setupController.signal.aborted) cancelRequestedRef.current.delete(id);
     }
-  }, [cleanupRemoteTarget, setUploadItems, updateItem, uploadPayload, sourceId]);
+  }, [cleanupRemoteTarget, provider, setUploadItems, updateItem, uploadPayload, sourceId]);
 
   const resumeUpload = useCallback(async (id: string, file: File) => {
     if (setupControllersRef.current.has(id) || controllersRef.current.has(id)) {

@@ -33,8 +33,8 @@ export function sealDriveCredential(token: string, ownerId: string, sourceId: st
 
 function readDriveCredential(source: StorageConnection) {
   try {
-    const [version, iv, tag, ciphertext] = source.credential.split(".");
-    if (version !== "v1") throw new Error("Unsupported credential version.");
+    const [version, iv, tag, ciphertext] = source.credential?.split(".") ?? [];
+    if (version !== "v1" || !iv || !tag || !ciphertext) throw new Error("Unsupported credential version.");
     const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), Buffer.from(iv, "base64url"));
     decipher.setAAD(Buffer.from(JSON.stringify(["google-drive", source.ownerId, source.id])));
     decipher.setAuthTag(Buffer.from(tag, "base64url"));
@@ -126,7 +126,7 @@ async function refreshDriveToken(source: StorageConnection, readOnly: boolean, s
 }
 
 type Token = { accessToken: string; expiresAt: number };
-const accessTokens = new Map<string, { credential: string; pending: Promise<Token>; expiresAt: number }>();
+const accessTokens = new Map<string, { credential: string | null; pending: Promise<Token>; expiresAt: number }>();
 
 export function getDriveAccessToken(source: StorageConnection) {
   const previous = accessTokens.get(source.id);

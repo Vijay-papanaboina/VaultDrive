@@ -107,6 +107,7 @@ export function DriveHeader() {
   };
 
   const handleExport = () => {
+    if (source.readOnly) return;
     setIsDownloadChoiceOpen(false);
     exportFilesList();
     setIsExportModalOpen(true);
@@ -228,14 +229,16 @@ export function DriveHeader() {
                     </span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => requestDeleteMany(selectedFiles.map(({ driveFile, displayName }) => ({ driveFile, displayName })))}
-                    className="flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Trash selected</span>
-                  </button>
+                  {!source.readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => requestDeleteMany(selectedFiles.map(({ driveFile, displayName }) => ({ driveFile, displayName })))}
+                      className="flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Trash selected</span>
+                    </button>
+                  )}
 
                   <button
                     onClick={clearSelection}
@@ -266,7 +269,7 @@ export function DriveHeader() {
                 </button>
               )}
 
-              {uploadList.length > 0 && (
+              {source.canUpload && uploadList.length > 0 && (
                 <button
                   onClick={() => setIsUploadsOpen(true)}
                   className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-all hover:bg-white/10 hover:text-foreground cursor-pointer"
@@ -313,24 +316,28 @@ export function DriveHeader() {
               Download selected files
             </DialogTitle>
             <DialogDescription className="text-muted-foreground text-xs">
-              Choose whether to export the encrypted file list or decrypt and save the original files in your browser.
+              {source.readOnly
+                ? "Decrypt and save the original files in your browser."
+                : "Choose whether to export the encrypted file list or decrypt and save the original files in your browser."}
             </DialogDescription>
           </DialogHeader>
 
           <div className="mt-3 grid gap-3">
-            <button
-              type="button"
-              onClick={handleExport}
-              className="flex items-start gap-3 rounded-xl border border-white/10 bg-white/5 p-4 text-left transition-colors hover:border-violet-400/40 hover:bg-violet-500/10"
-            >
-              <List className="mt-0.5 h-5 w-5 shrink-0 text-violet-400" />
-              <span className="flex flex-col gap-1">
-                <span className="text-sm font-medium">Download file list</span>
-                <span className="text-xs leading-relaxed text-muted-foreground">
-                  Save files.txt for rclone and local CLI decryption.
+            {!source.readOnly && (
+              <button
+                type="button"
+                onClick={handleExport}
+                className="flex items-start gap-3 rounded-xl border border-white/10 bg-white/5 p-4 text-left transition-colors hover:border-violet-400/40 hover:bg-violet-500/10"
+              >
+                <List className="mt-0.5 h-5 w-5 shrink-0 text-violet-400" />
+                <span className="flex flex-col gap-1">
+                  <span className="text-sm font-medium">Download file list</span>
+                  <span className="text-xs leading-relaxed text-muted-foreground">
+                    Save files.txt for rclone and local CLI decryption.
+                  </span>
                 </span>
-              </span>
-            </button>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleOriginalDownload}
@@ -507,25 +514,27 @@ export function DriveHeader() {
         </DialogContent>
       </Dialog>
 
+      {source.canUpload && (
       <Dialog open={isUploadsOpen} onOpenChange={setIsUploadsOpen}>
         <DialogContent className="max-w-lg border-white/10 bg-[#0f0f13]/95 text-foreground backdrop-blur-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-lg font-semibold"><Upload className="h-5 w-5 text-emerald-400" />Uploads</DialogTitle>
-            <DialogDescription className="text-xs text-muted-foreground">Upload sessions are memory-only. Reload, reopen, or lock the vault ends the ability to resume. Clearing history does not delete Drive files.</DialogDescription>
+            <DialogDescription className="text-xs text-muted-foreground">Upload sessions are memory-only. Reload, reopen, or lock the vault ends the ability to resume. Clearing history does not delete uploaded files.</DialogDescription>
           </DialogHeader>
           <input type="file" className="hidden" id="resume-upload-source" onChange={handleResumeFile} />
           <div className="mt-2 max-h-[55vh] space-y-2 overflow-y-auto pr-1 custom-scrollbar">
             {uploadList.map((item) => {
               const active = ["preparing", "meta", "encrypting", "uploading", "retrying", "finalizing"].includes(item.stage);
               const progress = item.encryptedSize ? Math.min(100, item.bytesUploaded / item.encryptedSize * 100) : 0;
-              const label = item.stage === "preparing" ? "Preparing encryption" : item.stage === "meta" ? "Uploading encrypted metadata" : item.stage === "encrypting" ? "Encrypting stream" : item.stage === "uploading" ? "Uploading encrypted stream" : item.stage === "retrying" ? "Checking Drive resume point" : item.stage === "finalizing" ? "Finalizing encrypted upload" : item.stage === "paused" ? "Paused - choose source to resume" : item.stage === "complete" ? "Complete" : "Failed - choose source to resume";
-              return <div key={item.id} className="rounded-xl border border-white/8 bg-white/3 p-3"><div className="flex items-start gap-3"><div className="mt-0.5">{item.stage === "complete" ? <Check className="h-4 w-4 text-emerald-400" /> : item.stage === "failed" ? <AlertCircle className="h-4 w-4 text-amber-400" /> : active ? <Loader2 className="h-4 w-4 animate-spin text-violet-400" /> : <Pause className="h-4 w-4 text-muted-foreground" />}</div><div className="min-w-0 flex-1"><div className="flex items-center justify-between gap-2"><p className="truncate text-sm font-medium">{item.filename}</p>{item.resumable && !active && <button type="button" onClick={() => { setResumeTarget(item.id); document.getElementById("resume-upload-source")?.click(); }} className="text-[11px] text-emerald-300 hover:text-emerald-200"><RotateCcw className="mr-1 inline h-3 w-3" />Resume</button>}</div><div className="mt-1 flex justify-between gap-3 text-[11px] text-muted-foreground"><span>{label}</span><span>{formatDownloadBytes(item.bytesUploaded)} / {formatDownloadBytes(item.encryptedSize)}</span></div><div className="mt-2 h-1 overflow-hidden rounded-full bg-white/10"><div className={`h-full rounded-full transition-[width] duration-300 ${item.stage === "failed" ? "bg-amber-400" : "bg-emerald-400"}`} style={{ width: `${progress}%` }} /></div>{item.error && <p className="mt-1.5 text-[11px] text-amber-200/80">{item.error}</p>} {item.resumable && !active && <button type="button" onClick={() => void cancelUpload(item.id)} className="mt-2 text-[11px] text-muted-foreground hover:text-red-300">Cancel and remove encrypted pair</button>}</div></div></div>;
+              const label = item.stage === "preparing" ? "Preparing encryption" : item.stage === "meta" ? "Uploading encrypted metadata" : item.stage === "encrypting" ? "Encrypting stream" : item.stage === "uploading" ? "Uploading encrypted stream" : item.stage === "retrying" ? "Checking upload resume point" : item.stage === "finalizing" ? "Finalizing encrypted upload" : item.stage === "paused" ? "Paused - choose source to resume" : item.stage === "complete" ? "Complete" : "Failed - choose source to resume";
+              return <div key={item.id} className="rounded-xl border border-white/8 bg-white/3 p-3"><div className="flex items-start gap-3"><div className="mt-0.5">{item.stage === "complete" ? <Check className="h-4 w-4 text-emerald-400" /> : item.stage === "failed" ? <AlertCircle className="h-4 w-4 text-amber-400" /> : active ? <Loader2 className="h-4 w-4 animate-spin text-violet-400" /> : <Pause className="h-4 w-4 text-muted-foreground" />}</div><div className="min-w-0 flex-1"><div className="flex items-center justify-between gap-2"><p className="truncate text-sm font-medium">{item.filename}</p>{item.resumable && !active && <button type="button" onClick={() => { setResumeTarget(item.id); document.getElementById("resume-upload-source")?.click(); }} className="text-[11px] text-emerald-300 hover:text-emerald-200"><RotateCcw className="mr-1 inline h-3 w-3" />Resume</button>}</div><div className="mt-1 flex justify-between gap-3 text-[11px] text-muted-foreground"><span>{label}</span><span>{formatDownloadBytes(item.bytesUploaded)} / {formatDownloadBytes(item.encryptedSize)}</span></div><div className="mt-2 h-1 overflow-hidden rounded-full bg-white/10"><div className={`h-full rounded-full transition-[width] duration-300 ${item.stage === "failed" ? "bg-amber-400" : "bg-emerald-400"}`} style={{ width: `${progress}%` }} /></div>{item.error && <p className="mt-1.5 text-[11px] text-amber-200/80">{item.error}</p>} {item.resumable && !active && <button type="button" onClick={() => void cancelUpload(item.id)} className="mt-2 text-[11px] text-muted-foreground hover:text-red-300">{source.provider === "s3" ? "Cancel unfinished upload" : "Cancel and remove encrypted pair"}</button>}</div></div></div>;
             })}
           </div>
           {uploadHistoryError && <p role="alert" className="mt-2 text-xs text-amber-200">{uploadHistoryError}</p>}
           <div className="mt-2 flex justify-end"><button type="button" onClick={() => void handleClearUploadHistory()} className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-muted-foreground hover:bg-white/10 hover:text-foreground">Clear completed and failed</button></div>
         </DialogContent>
       </Dialog>
+      )}
 
       <Dialog open={isBatchResultOpen} onOpenChange={setIsBatchResultOpen}>
         <DialogContent className="max-w-md border-white/10 bg-[#0f0f13]/95 text-foreground backdrop-blur-2xl">
@@ -558,6 +567,7 @@ export function DriveHeader() {
       </Dialog>
 
       {/* Rclone Command helper Dialog */}
+      {!source.readOnly && (
       <Dialog open={isExportModalOpen} onOpenChange={setIsExportModalOpen}>
         <DialogContent className="max-w-md border-white/10 bg-[#0f0f13]/95 text-foreground backdrop-blur-2xl">
           <DialogHeader>
@@ -624,6 +634,7 @@ export function DriveHeader() {
           </div>
         </DialogContent>
       </Dialog>
+      )}
       <GlobalSearchModal isOpen={isSearchOpen} onClose={() => setIsSearchOpen(false)} />
     </>
   );

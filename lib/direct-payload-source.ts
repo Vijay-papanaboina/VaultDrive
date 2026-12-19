@@ -1,7 +1,7 @@
 "use client";
 
 const READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
-const META_FILE_ID = /^[A-Za-z0-9_-]{1,256}$/;
+const META_FILE_ID = /^[A-Za-z0-9_-]{1,1380}$/;
 const PAYLOAD_FILE_ID = /^[A-Za-z0-9_-]{1,256}$/;
 const MAX_RANGE_BYTES = 4 * 1024 * 1024;
 const MAX_RESOURCE_KEY_LENGTH = 2048;
@@ -16,16 +16,28 @@ export interface DirectPayloadRange {
   end: number;
 }
 
-export interface DirectPayloadSession {
+interface PayloadSession {
   downloadUri: string;
   partialDownloadAllowed: boolean;
   payloadFileId: string;
   encryptedSize: number;
+  expiresAt: number;
+}
+
+interface DrivePayloadSession extends PayloadSession {
+  transport?: never;
   resourceKey?: string;
   accessToken: string;
   scope: string;
-  expiresAt: number;
 }
+
+export interface S3PayloadSession extends PayloadSession {
+  transport: "s3";
+  etag: string;
+  bucketOwner: string;
+}
+
+export type DirectPayloadSession = DrivePayloadSession | S3PayloadSession;
 
 export interface DirectPayloadSourceOptions {
   signal?: AbortSignal;
@@ -121,6 +133,7 @@ function parseSession(value: unknown): DirectPayloadSession {
     throw new Error("The direct download session is invalid.");
   }
   const session = value as Record<string, unknown>;
+  if (session.transport === "s3") return parseS3Session(session);
   const allowedKeys = new Set([
     "downloadUri",
     "partialDownloadAllowed",
@@ -185,6 +198,32 @@ function parseSession(value: unknown): DirectPayloadSession {
   };
 }
 
+function parseS3Session(session: Record<string, unknown>): S3PayloadSession {
+  const { downloadUri, payloadFileId, encryptedSize, expiresAt, etag, bucketOwner } = session;
+  if (
+    typeof downloadUri !== "string" || downloadUri.length > 16_384 ||
+    typeof payloadFileId !== "string" || !PAYLOAD_FILE_ID.test(payloadFileId) ||
+    typeof encryptedSize !== "number" || !Number.isSafeInteger(encryptedSize) || encryptedSize <= 0 ||
+    typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
+    typeof etag !== "string" || !/^"[a-zA-Z0-9_-]{1,128}"$/.test(etag) ||
+    typeof bucketOwner !== "string" || !/^\d{12}$/.test(bucketOwner) ||
+    session.partialDownloadAllowed !== true
+  ) {
+    throw new Error("The S3 download session is invalid.");
+  }
+  const url = new URL(downloadUri);
+  const signedHeaders = url.searchParams.get("X-Amz-SignedHeaders")?.split(";") ?? [];
+  if (
+    url.protocol !== "https:" || !/^s3\.[a-z0-9-]+\.amazonaws\.com$/.test(url.hostname) ||
+    url.username || url.password || url.port || url.hash ||
+    !url.searchParams.has("X-Amz-Signature") ||
+    !signedHeaders.includes("if-match") || !signedHeaders.includes("x-amz-expected-bucket-owner")
+  ) {
+    throw new Error("The S3 download session is invalid.");
+  }
+  return { transport: "s3", downloadUri: url.href, payloadFileId, encryptedSize, expiresAt, etag, bucketOwner, partialDownloadAllowed: true };
+}
+
 function validateRange(range: DirectPayloadRange | undefined): DirectPayloadRange | undefined {
   if (range === undefined) return undefined;
   if (
@@ -202,11 +241,11 @@ function validateRange(range: DirectPayloadRange | undefined): DirectPayloadRang
 function rangeLengthHeader(response: Response): number {
   const value = response.headers.get("Content-Length");
   if (!value || !/^\d+$/.test(value)) {
-    throw new Error("Google Drive returned an invalid payload range.");
+    throw new Error("The storage provider returned an invalid payload range.");
   }
   const length = Number(value);
   if (!Number.isSafeInteger(length)) {
-    throw new Error("Google Drive returned an invalid payload range.");
+    throw new Error("The storage provider returned an invalid payload range.");
   }
   return length;
 }
@@ -218,7 +257,7 @@ function validateReadableContentRange(
   total: number
 ): void {
   const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(value);
-  if (!match) throw new Error("Google Drive returned an invalid payload range.");
+  if (!match) throw new Error("The storage provider returned an invalid payload range.");
   const start = Number(match[1]);
   const end = Number(match[2]);
   const contentTotal = Number(match[3]);
@@ -230,7 +269,7 @@ function validateReadableContentRange(
     end !== expectedEnd ||
     contentTotal !== total
   ) {
-    throw new Error("Google Drive returned an invalid payload range.");
+    throw new Error("The storage provider returned an invalid payload range.");
   }
 }
 
@@ -269,21 +308,22 @@ function abortAwareSignal(lifetimeSignal: AbortSignal, callerSignal?: AbortSigna
 
 function sessionError(status: number): Error {
   if (status === 401) return new Error("Sign in again to create a direct download session.");
-  if (status === 403) return new Error("Google Drive access is required to download this file.");
+  if (status === 403) return new Error("Storage access is required to download this file.");
   if (status === 408 || status === 429 || status >= 500) {
     return new PayloadTransportError(status === 504 ? "Creating the direct download session timed out." : "Could not create a direct download session.");
   }
   return new Error("Could not create a direct download session.");
 }
 
-function googleResponseError(status: number): Error {
+function payloadResponseError(status: number, provider: string): Error {
   if (status === 408 || status === 429 || status >= 500) {
-    return new PayloadTransportError(`Google Drive download failed (HTTP ${status}).`);
+    return new PayloadTransportError(`${provider} download failed (HTTP ${status}).`);
   }
   if (AUTH_RETRY_STATUSES.has(status)) {
-    return new Error("Direct Drive authorization failed. Reconnect your Google account and try again.");
+    return new Error(`${provider} download authorization failed. Reconnect the storage source and try again.`);
   }
-  return new Error(`Google Drive download failed (HTTP ${status}).`);
+  if (status === 412) return new Error("The encrypted payload changed while downloading. Start the download again.");
+  return new Error(`${provider} download failed (HTTP ${status}).`);
 }
 
 export function createDirectPayloadSource(
@@ -415,9 +455,15 @@ export function createDirectPayloadSource(
       }
     }
 
-    const headers = new Headers({ Authorization: `Bearer ${currentSession.accessToken}` });
-    if (currentSession.resourceKey) {
-      headers.set("X-Goog-Drive-Resource-Keys", `${currentSession.payloadFileId}/${currentSession.resourceKey}`);
+    const headers = new Headers();
+    if (currentSession.transport === "s3") {
+      headers.set("If-Match", currentSession.etag);
+      headers.set("X-Amz-Expected-Bucket-Owner", currentSession.bucketOwner);
+    } else {
+      headers.set("Authorization", `Bearer ${currentSession.accessToken}`);
+      if (currentSession.resourceKey) {
+        headers.set("X-Goog-Drive-Resource-Keys", `${currentSession.payloadFileId}/${currentSession.resourceKey}`);
+      }
     }
     if (range) headers.set("Range", `bytes=${range.start}-${range.end}`);
 
@@ -434,7 +480,7 @@ export function createDirectPayloadSource(
       });
     } catch {
       if (callerSignal?.aborted || closed || lifetimeSignal.aborted) throw abortError();
-      throw new PayloadTransportError("Could not connect to Google Drive to download this file.");
+      throw new PayloadTransportError("Could not connect to the storage provider to download this file.");
     }
 
     if (callerSignal?.aborted || closed || lifetimeSignal.aborted) {
@@ -479,9 +525,10 @@ export function createDirectPayloadSource(
         throw error;
       }
 
+      const provider = currentSession.transport === "s3" ? "Amazon S3" : "Google Drive";
       if (AUTH_RETRY_STATUSES.has(response.status)) {
         await discardBody(response);
-        if (staleSession) throw googleResponseError(response.status);
+        if (staleSession) throw payloadResponseError(response.status, provider);
         staleSession = currentSession;
         currentSession = null;
         continue;
@@ -496,7 +543,7 @@ export function createDirectPayloadSource(
           await abortableDelay(delayMs, retrySignal);
           continue;
         }
-        throw googleResponseError(status);
+        throw payloadResponseError(status, provider);
       }
 
       if (range) {
@@ -506,14 +553,14 @@ export function createDirectPayloadSource(
           const status = response.status;
           await discardBody(response);
           throw response.status !== 206
-            ? googleResponseError(status)
-            : new Error("Google Drive returned an empty payload range.");
+            ? payloadResponseError(status, provider)
+            : new Error("The storage provider returned an empty payload range.");
         }
 
         let contentLength: number;
         try {
           contentLength = rangeLengthHeader(response);
-          if (contentLength !== expectedLength) throw new Error("Google Drive returned an invalid payload range.");
+          if (contentLength !== expectedLength) throw new Error("The storage provider returned an invalid payload range.");
           const contentRange = response.headers.get("Content-Range");
           if (contentRange !== null) {
             validateReadableContentRange(contentRange, range, expectedEnd, currentSession.encryptedSize);
@@ -539,13 +586,13 @@ export function createDirectPayloadSource(
         const status = response.status;
         await discardBody(response);
         throw response.status !== 200
-          ? googleResponseError(status)
-          : new Error("Google Drive returned an empty payload.");
+          ? payloadResponseError(status, provider)
+          : new Error("The storage provider returned an empty payload.");
       }
       const contentLength = response.headers.get("Content-Length");
       if (contentLength !== null && (!/^\d+$/.test(contentLength) || Number(contentLength) !== currentSession.encryptedSize)) {
         await discardBody(response);
-        throw new Error("Google Drive returned an invalid encrypted payload size.");
+        throw new Error("The storage provider returned an invalid encrypted payload size.");
       }
       return response;
     }

@@ -1,13 +1,14 @@
 # Routes and Components
 
-The Encrypted GDrive project uses the Next.js App Router. Authenticated routes handle folder and metadata operations and create small JSON upload/download sessions. Original encrypted payload downloads, preview Range reads, and resumable upload chunks then move directly between the browser and Google Drive.
+VaultDrive uses the Next.js App Router. Authenticated routes handle folder and metadata operations and create small JSON upload/download sessions. Original encrypted payload downloads, preview Range reads, and resumable upload chunks then move directly between the browser and the connected provider.
 
 ## Page Routes
 
 - `/app/layout.tsx`: Root layout that mounts CryptoProvider for the in-memory vault key.
-- `/app/page.tsx`: The landing page which handles initial authentication (Google OAuth login via Better Auth) and redirects logged-in users to `/sources`. Google sign-in requests only identity scopes.
-- `/sources`: Lists storage connections and starts manual Google Drive authorization.
+- `/`: Validates the session against PostgreSQL before redirecting to `/sources`. The sign-in page stays visible for expired or revoked sessions. Google sign-in requests only identity scopes.
+- `/sources`: Lists storage connections and starts Google Drive authorization or Amazon S3 setup.
 - `/sources/[sourceId]/setup`: Lets a signed-in user choose a My Drive folder for a new source.
+- `/sources/[sourceId]/setup/s3`: Shows the External ID and configures the bucket, region, prefix, and IAM role. After connecting, use this page to enable or disable uploads.
 - `/drive`: Redirects to Sources. Old folder and search URLs redirect into the sole active Drive source when one exists.
 - `/sources/[sourceId]/browse/[folderId]`: The folder browser page that mounts `FolderView` to fetch, decrypt, and display `.meta` items in a specific directory.
 - `/sources/[sourceId]/browse/[folderId]/search`: Recursive search page that mounts `SearchView` to recursively fetch, decrypt, and display all files under a selected folder and its subdirectories.
@@ -18,12 +19,13 @@ Better Auth stores application sessions and identity accounts in PostgreSQL thro
 
 - `/api/auth/[...all]/route.ts`: Better Auth endpoints managing Google OAuth, session cookies, and PostgreSQL connections. HTTP access-token and refresh-token paths are disabled.
 - `POST /api/sources/connect/google` begins manual PKCE authorization, and `GET /api/sources/connect/google/callback` consumes the one-time state for the same session.
+- `POST /api/sources/connect/s3` creates a pending connection, and `POST /api/sources/{sourceId}/s3` verifies its IAM trust and access before activation or before enabling uploads on an existing source.
 - `POST /api/sources/{sourceId}/root` activates the source, and `POST /api/sources/{sourceId}/disconnect` removes it from VaultDrive.
-- `/api/sources/{sourceId}/folders/route.ts`: Proxies requests to `lib/google-drive.ts` (`listFolders`). Queries the Google Drive API for folder structures within a specified parent ID.
+- `/api/sources/{sourceId}/folders/route.ts`: Lists child Drive folders or S3 prefixes through the active connector.
 - `/api/sources/{sourceId}/meta/route.ts`: Queries the list of `.meta` files inside a given parent folder and hides incomplete metadata uploads.
 - `/api/sources/{sourceId}/meta/[fileId]/route.ts`: `GET` fetches bounded encrypted `.meta` bytes. `PUT` remains a separate bounded proxy operation that accepts an already encrypted `application/octet-stream` body and replaces only that Drive file's content after checking the optional `If-Unmodified-Since` value. `DELETE` moves the verified `.meta` and original pair to recoverable Google Drive Trash after explicit confirmation; clearing transfer history does not delete Drive files.
-- `/api/sources/{sourceId}/payload/[metaFileId]/route.ts`: Authenticated `POST` resolves the securely paired payload and creates a Google `files.download` operation. It polls pending operations server-side and returns JSON with a validated `downloadUri`, encrypted size, resource key when present, and a short-lived `drive.readonly` token. The browser sends the resource key on direct Google requests when present. The route never fetches or relays payload bytes. `GET` returns 405, with no proxy fallback.
-- `/api/sources/{sourceId}/path/route.ts`: Resolves folder path lineage by walking up the parent tree in Google Drive, returning breadcrumb data.
+- `/api/sources/{sourceId}/payload/[metaFileId]/route.ts`: Authenticated `POST` resolves the paired payload. Drive returns a validated download URI and short-lived `drive.readonly` token. S3 returns a presigned GET URL bound to the bucket owner and ETag. In both cases the browser fetches payload bytes directly. `GET` returns 405.
+- `/api/sources/{sourceId}/path/route.ts`: Returns breadcrumbs from the Drive parent tree or the S3 prefix.
 
 ## Shared Client Utilities
 
@@ -34,7 +36,7 @@ Several client-side helpers are now shared across both the normal folder view an
 - `lib/meta-decryption.ts`: Shared worker/decrypt/cache-update helpers used by both decryption hooks.
 - `lib/crypto.ts`: Decrypts metadata archives and rebuilds/encrypts edited `details.json` plus the thumbnail entirely in the browser.
 - `lib/storage/server/google-credentials.ts`: Uses the source's encrypted server-side refresh grant to request exactly `https://www.googleapis.com/auth/drive.readonly`, then checks the returned scope. The token is not persisted or returned from broad access-token APIs.
-- `lib/direct-payload-source.ts`: Keeps one download session in a per-source memory closure, fetches payload data directly from Google Drive, and renews near token expiry or once after a 401, 403, 404, or 410 response. It pins payload ID and size across renewal and never falls back to an app byte proxy.
+- `lib/direct-payload-source.ts`: Keeps one download session in a per-source memory closure, fetches payload data directly from the provider, and renews expiring capabilities. It pins payload ID and size across renewal and also pins the ETag for S3.
 - `lib/random-access-age-reader.ts`: Uses the direct payload source for bounded encrypted ranges and retains strict 206, byte-count, and content-range validation. When Google CORS hides `Content-Range`, the source checks `Content-Length` against the requested range and pinned encrypted size, then synthesizes the header locally.
 - `lib/direct-drive-upload.ts`: Validates Google resumable upload capability URLs and sends bounded chunks directly to Google Drive without a browser write bearer token. It requests `X-GUploader-No-308: yes` and normalizes Google's exposed status override locally so incomplete uploads cannot become browser redirects.
 - `hooks/use-drive-file-browser-state.ts`: Shared inline search and sort state for the file browser shell.
@@ -84,11 +86,11 @@ The UI is broken down into specific interactive client components ensuring optim
 
 9. `FileDownloadProvider` and `FileDownloadButton`:
    - Share one FIFO download queue across cards, detail modals, and the header, defaulting to three active files and four ordered range requests per file. Both limits are configurable from one to six.
-   - Request session JSON from the app, then fetch encrypted payload bytes directly from Google Drive. The short-lived read-only token stays in the source closure, not localStorage, sessionStorage, OPFS, or React Query.
+   - Request session JSON from the app, then fetch encrypted payload bytes directly from the connected provider. Read tokens and signed URLs stay in the source's memory closure.
    - Display queued, paused, preparing, decrypting/writing, finalizing, success, and retry states. Pause retains the committed plaintext offset, and resume continues from that point. Recoverable read or connection failures can Continue from the committed offset; write or integrity failures require discard and restart. Supported browsers write decrypted chunks directly to disk; other browsers use a Blob fallback.
 
 10. `MediaPreviewProvider` and the random-access age reader:
-   - Request session JSON from the app, then make direct Google Drive Range requests. `partialDownloadAllowed` must be true, and a real 206 response plus exposed `Content-Length` must match the requested range and pinned encrypted size. The source supplies a locally synthesized `Content-Range` only when CORS hides that header.
+   - Request session JSON from the app, then make Range requests directly to the connected provider. `partialDownloadAllowed` must be true, and a real 206 response plus exposed `Content-Length` must match the requested range and pinned encrypted size. The Drive source can synthesize `Content-Range` when CORS hides it. S3 CORS must expose `Content-Range`.
    - Existing MP4Box/MSE seek, preload, and playback loops are unchanged. MP4 preview uses bounded in-memory ranges and the optional encrypted preview cache. Native and fallback playback can use temporary plaintext browser caching where needed.
 
 11. `MetaDetailModal`:
@@ -99,9 +101,10 @@ The UI is broken down into specific interactive client components ensuring optim
    - `POST /api/sources/{sourceId}/upload/meta` accepts JSON containing the folder ID, encrypted metadata size, and optional opaque ID. It creates an empty `<id>.meta` file and returns its Google resumable session URL, without receiving metadata bytes.
    - The browser uploads encrypted `.meta` chunks directly to Google Drive, then calls `POST /api/sources/{sourceId}/upload/meta-complete`. The server verifies the exact expected size and marks metadata ready before any payload session can be created.
    - `POST /api/sources/{sourceId}/upload/session` creates the opaque payload and returns its resumable Google session. The browser age-encrypts the original in bounded chunks and sends direct PUT requests without a write bearer token.
-   - `POST /api/sources/{sourceId}/upload/complete` remains for legacy payload finalization. `DELETE /api/sources/{sourceId}/upload/cleanup` safely removes known unfinished metadata or payload targets, can recover an unfinished payload's bound ID from its metadata ID when a session response was lost, and refuses completed or mismatched targets.
-   - Upload control calls accept JSON bodies of at most 8 KiB. Chunks go directly to Google Drive. Original names and plaintext never reach these routes.
-   - Upload session state and sealed age context are held in provider memory only. Reload, reopening the site, or locking the vault ends the ability to resume; clearing upload history does not delete Drive files.
+   - For an upload-enabled S3 source, `POST /api/sources/{sourceId}/upload/part` signs an encrypted part and `POST /api/sources/{sourceId}/upload/status` returns the confirmed byte offset for resume. The same metadata and payload setup routes issue multipart sessions.
+   - `POST /api/sources/{sourceId}/upload/complete` finalizes legacy Drive uploads or completes the S3 payload and then publishes its metadata. `DELETE /api/sources/{sourceId}/upload/cleanup` aborts unfinished S3 multipart sessions or cleans up known unfinished Drive targets.
+   - Upload control calls accept JSON bodies of at most 8 KiB. Encrypted chunks go directly to the connected provider. Original names and plaintext never reach these routes.
+   - Upload session state and sealed age context are held in provider memory only. Reload, reopening the site, or locking the vault ends the ability to resume; clearing upload history leaves stored files in place.
 
 ## Data Hooks
 

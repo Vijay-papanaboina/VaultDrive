@@ -2,6 +2,7 @@
 
 import { Loader2, Trash2 } from "lucide-react";
 import { useFileDelete, type FileDeleteTarget } from "@/components/file-delete-provider";
+import { useStorageSource } from "@/hooks/use-storage-source";
 
 interface FileDeleteButtonProps {
   target: FileDeleteTarget;
@@ -10,6 +11,7 @@ interface FileDeleteButtonProps {
 }
 
 export function FileDeleteButton({ target, showLabel = false, className = "" }: FileDeleteButtonProps) {
+  const { readOnly } = useStorageSource();
   const { requestDelete, isDeleting, isDeleted, isUploadActive } = useFileDelete();
   const metaFileId = target.driveFile.id;
   const deleting = isDeleting(metaFileId);
@@ -23,6 +25,8 @@ export function FileDeleteButton({ target, showLabel = false, className = "" }: 
       : deleting
         ? "Moving both files to Trash"
         : `Delete ${target.displayName}`;
+
+  if (readOnly) return null;
 
   return (
     <button

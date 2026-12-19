@@ -17,6 +17,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { KeyRound, Copy, Check, Eye, EyeOff, LogOut, Shield, SlidersHorizontal } from "lucide-react";
 import { useMediaPreview } from "@/components/media-preview-provider";
+import { useStorageSource } from "@/hooks/use-storage-source";
 import { DownloadSettingsDialog } from "@/components/download-settings-dialog";
 
 interface AgeKeysDialogProps {
@@ -135,6 +136,7 @@ function AgeKeysDialog({ isOpen, onClose, identity }: AgeKeysDialogProps) {
 
 export function UserMenu() {
   const router = useRouter();
+  const source = useStorageSource();
   const { data: session } = useSession();
   const { getPassphrase, clearPassphrase } = useCrypto();
   const { encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled } = useMediaPreview();
@@ -174,7 +176,9 @@ export function UserMenu() {
           <DropdownMenuSeparator />
           <DropdownMenuItem className="gap-2 text-muted-foreground" disabled>
             <Shield className="h-3.5 w-3.5" />
-            Drive access for encrypted metadata saves
+            {source.provider === "s3"
+              ? source.canUpload ? "S3 access with encrypted uploads" : "Read-only S3 access"
+              : "Drive access for encrypted metadata saves"}
           </DropdownMenuItem>
           <DropdownMenuCheckboxItem
             id="encrypted-preview-disk-cache-toggle"

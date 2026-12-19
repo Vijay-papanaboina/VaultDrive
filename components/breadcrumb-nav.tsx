@@ -11,7 +11,7 @@ interface BreadcrumbNavProps {
 }
 
 export function BreadcrumbNav({ path }: BreadcrumbNavProps) {
-  const { sourceId } = useStorageSource();
+  const { sourceId, provider, label } = useStorageSource();
   const rootHref = storageBrowsePath(sourceId, "root");
   return (
     <nav aria-label="Folder path" className="flex items-center gap-1 text-sm">
@@ -21,11 +21,11 @@ export function BreadcrumbNav({ path }: BreadcrumbNavProps) {
         className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted-foreground transition-colors hover:text-foreground"
       >
         <Home className="h-3.5 w-3.5" />
-        <span>My Drive</span>
+        <span>{provider === "s3" ? label : "My Drive"}</span>
       </Link>
 
       {path
-        .filter((item) => item.name.toLowerCase() !== "my drive")
+        .filter((item) => provider === "s3" ? item.id !== "root" : item.name.toLowerCase() !== "my drive")
         .map((item, i, filteredArray) => {
           const isLast = i === filteredArray.length - 1;
           return (

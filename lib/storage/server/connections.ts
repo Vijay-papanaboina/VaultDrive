@@ -6,8 +6,8 @@ export interface StorageConnection {
   ownerId: string;
   provider: string;
   label: string;
-  googleSubject: string;
-  credential: string;
+  googleSubject: string | null;
+  credential: string | null;
   rootFolderId: string | null;
 }
 
@@ -21,7 +21,17 @@ export async function listStorageSources(ownerId: string) {
       ORDER BY created_at`,
     [ownerId],
   );
-  return result.rows;
+  const ids = result.rows.filter((source) => source.provider === "s3" && source.rootFolderId).map(({ id }) => id);
+  const enabled = new Set<string>();
+  if (ids.length) {
+    const { rows } = await database.query<{ id: string }>(
+      `SELECT source_id AS id FROM storage_s3_connections s3
+       WHERE source_id = ANY($1::uuid[]) AND (to_jsonb(s3)->>'allow_uploads')::boolean`,
+      [ids],
+    );
+    for (const { id } of rows) enabled.add(id);
+  }
+  return result.rows.map((source) => ({ ...source, allowUploads: source.provider === "google-drive" || enabled.has(source.id) }));
 }
 
 export async function getOwnedSource(ownerId: string, id: string): Promise<StorageConnection | null> {
@@ -48,7 +58,7 @@ export async function createPendingDriveSource(
   const id = randomUUID();
   await database.query(
     `WITH expired AS (
-      DELETE FROM storage_connections WHERE root_folder_id IS NULL AND created_at <= now() - interval '1 hour'
+      DELETE FROM storage_connections WHERE provider = 'google-drive' AND root_folder_id IS NULL AND created_at <= now() - interval '1 hour'
     )
     INSERT INTO storage_connections (id, owner_id, provider, label, google_subject, credential)
     VALUES ($1, $2, 'google-drive', $3, $4, $5)`,
@@ -63,6 +73,7 @@ export async function activateDriveSource(
   label: string,
   rebind: (source: StorageConnection, id: string) => string,
 ) {
+  if (source.provider !== "google-drive" || !source.googleSubject) return null;
   const client = await database.connect();
   try {
     await client.query("BEGIN");

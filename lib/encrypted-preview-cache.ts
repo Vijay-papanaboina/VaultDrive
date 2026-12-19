@@ -67,7 +67,7 @@ export class EncryptedPreviewCache {
 
   async open(metaFileId: string) {
     if (this.key) throw new Error("Encrypted preview cache is already open");
-    const safeId = metaFileId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeId = metaFileId.slice(0, 128).replace(/[^a-zA-Z0-9_-]/g, "_");
     const token = typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;

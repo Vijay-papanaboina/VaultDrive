@@ -10,6 +10,9 @@ import type { ProgressiveMetaFile } from "@/types";
 export interface StorageSource {
   sourceId: string;
   label: string;
+  provider: string;
+  readOnly: boolean;
+  canUpload: boolean;
 }
 
 const StorageSourceContext = createContext<StorageSource | null>(null);
@@ -40,9 +43,12 @@ function SourceQueryCacheCleanup({ children }: { children: React.ReactNode }) {
 export function StorageSourceProvider({
   sourceId,
   label,
+  provider,
+  readOnly,
+  canUpload,
   children,
 }: StorageSource & { children: React.ReactNode }) {
-  const source = { sourceId, label };
+  const source = { sourceId, label, provider, readOnly, canUpload };
 
   return (
     <StorageSourceContext.Provider value={source}>

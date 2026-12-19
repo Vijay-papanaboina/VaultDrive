@@ -23,7 +23,7 @@ interface FolderViewProps {
 
 export function FolderView({ folderId }: FolderViewProps) {
   const [isUploadOpen, setIsUploadOpen] = useState(false);
-  const { sourceId } = useStorageSource();
+  const { sourceId, canUpload } = useStorageSource();
   const {
     clearPassphrase,
     dismissedPassphraseError,
@@ -99,7 +99,7 @@ export function FolderView({ folderId }: FolderViewProps) {
       <DriveFileBrowser
         folderId={folderId}
         heading="Files"
-        headingAccessory={
+        headingAccessory={canUpload ? (
           <button
             type="button"
             onClick={() => setIsUploadOpen(true)}
@@ -107,7 +107,7 @@ export function FolderView({ folderId }: FolderViewProps) {
           >
             <Upload className="h-3.5 w-3.5" />Upload
           </button>
-        }
+        ) : undefined}
         files={files}
         isListLoading={isListLoading}
         isDecrypting={isDecrypting}
@@ -127,12 +127,14 @@ export function FolderView({ folderId }: FolderViewProps) {
         onStop={decryptPrompt.stop}
         onReenter={decryptPrompt.reenter}
       />
-      <UploadModal
-        folderId={folderId}
-        open={isUploadOpen}
-        onOpenChange={setIsUploadOpen}
-        onUploaded={refetch}
-      />
+      {canUpload && (
+        <UploadModal
+          folderId={folderId}
+          open={isUploadOpen}
+          onOpenChange={setIsUploadOpen}
+          onUploaded={refetch}
+        />
+      )}
     </div>
   );
 }
