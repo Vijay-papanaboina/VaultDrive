@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Input } from "@/components/ui/input";
 import type { DecryptedMeta, ProgressiveMetaFile } from "@/types";
+import { MAX_METADATA_THUMBNAIL_BYTES, METADATA_THUMBNAIL_LIMIT_MESSAGE } from "@/lib/metadata-limits";
 import { useCrypto } from "@/hooks/use-crypto";
 import { encryptMetaZip, IMAGE_EXTS } from "@/lib/crypto";
 import { updateMetaFile } from "@/lib/drive-client";
@@ -187,8 +188,8 @@ function MetaDetailContent({
       setSaveError("Choose an image thumbnail file.");
       return;
     }
-    if (file.size > 25 * 1024 * 1024) {
-      setSaveError("Thumbnail images must be 25 MB or smaller.");
+    if (file.size > MAX_METADATA_THUMBNAIL_BYTES) {
+      setSaveError(METADATA_THUMBNAIL_LIMIT_MESSAGE);
       return;
     }
 

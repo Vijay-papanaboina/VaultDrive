@@ -176,9 +176,9 @@ export function UserMenu() {
           <DropdownMenuSeparator />
           <DropdownMenuItem className="gap-2 text-muted-foreground" disabled>
             <Shield className="h-3.5 w-3.5" />
-            {source.provider === "s3"
-              ? source.canUpload ? "S3 access with encrypted uploads" : "Read-only S3 access"
-              : "Drive access for encrypted metadata saves"}
+            {source.readOnly
+              ? source.canUpload ? "Encrypted uploads enabled" : "Read-only storage access"
+              : "Google Drive access"}
           </DropdownMenuItem>
           <DropdownMenuCheckboxItem
             id="encrypted-preview-disk-cache-toggle"

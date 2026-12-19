@@ -1,11 +1,15 @@
 import Link from "next/link";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { Cloud, Folder, Plus } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Cloud, Folder } from "lucide-react";
+import { ConnectStoragePicker, SourceActions } from "@/components/storage-source-controls";
 import { SourcesSignOut } from "@/components/sources-sign-out";
 import { auth } from "@/lib/auth";
 import { listStorageSources } from "@/lib/storage/server/connections";
+import { azureFederationConfig } from "@/lib/storage/server/azure-access";
+import { gcsBrokerConfig } from "@/lib/storage/server/gcs-access";
+import { googleStorageConfig } from "@/lib/storage/server/google-credentials";
+import { s3WorkloadRoleArn } from "@/lib/storage/server/s3-access";
 import { storageBrowsePath } from "@/lib/storage-paths";
 
 const notices: Record<string, string> = {
@@ -24,24 +28,26 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
   const sources = await listStorageSources(session.user.id);
   const { notice } = await searchParams;
   const message = typeof notice === "string" && Object.hasOwn(notices, notice) ? notices[notice] : null;
+  let driveAvailable = false;
+  try {
+    googleStorageConfig();
+    driveAvailable = true;
+  } catch {
+    // The connect endpoint reports the same configuration issue if called directly.
+  }
+  const providers = {
+    googleDrive: driveAvailable,
+    s3: Boolean(s3WorkloadRoleArn()),
+    gcs: Boolean(gcsBrokerConfig()),
+    azure: Boolean(azureFederationConfig()),
+  };
 
   return (
     <main className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 sm:py-12">
       <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
         <h1 className="text-2xl font-semibold tracking-tight">Sources</h1>
         <div className="flex flex-wrap items-center gap-2">
-          <form action="/api/sources/connect/azure" method="post">
-            <Button type="submit" variant="outline"><Plus className="size-4" />Connect Azure Blob Storage</Button>
-          </form>
-          <form action="/api/sources/connect/gcs" method="post">
-            <Button type="submit" variant="outline"><Plus className="size-4" />Connect Google Cloud Storage</Button>
-          </form>
-          <form action="/api/sources/connect/s3" method="post">
-            <Button type="submit" variant="outline"><Plus className="size-4" />Connect Amazon S3</Button>
-          </form>
-          <form action="/api/sources/connect/google" method="post">
-            <Button type="submit"><Plus className="size-4" />Connect Google Drive</Button>
-          </form>
+          <ConnectStoragePicker providers={providers} />
           <SourcesSignOut />
         </div>
       </div>
@@ -78,19 +84,12 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
                     </span>
                   </span>
                 </Link>
-                <div className="flex shrink-0 items-center gap-1">
-                  {objectStorage && source.rootFolderId && (
-                    <Link
-                      href={setupPath}
-                      className="rounded-md px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                    >
-                      Upload settings
-                    </Link>
-                  )}
-                  <form action={`/api/sources/${source.id}/disconnect`} method="post">
-                    <Button type="submit" variant="ghost" size="sm" aria-label={`Disconnect ${source.label}`}>Disconnect</Button>
-                  </form>
-                </div>
+                <SourceActions
+                  sourceId={source.id}
+                  sourceLabel={source.label}
+                  setupPath={setupPath}
+                  showUploadSettings={objectStorage && Boolean(source.rootFolderId)}
+                />
               </li>
             );
           })}

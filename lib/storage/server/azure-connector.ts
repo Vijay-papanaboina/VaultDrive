@@ -1,3 +1,4 @@
+import { MAX_ENCRYPTED_METADATA_BYTES as MAX_METADATA_BYTES } from "@/lib/metadata-limits";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { AZURE_STAGING, azureCors } from "@/lib/storage/azure-setup";
@@ -9,7 +10,6 @@ import { azureUploadMethods, verifyAzureUploads } from "./azure-upload";
 import { safeObjectPath } from "./object-path";
 
 const META_NAME = /^\d{1,32}\.meta$/;
-const MAX_METADATA_BYTES = 25 * 1024 * 1024;
 
 function encodePath(path: string) {
   return path ? "az_" + Buffer.from(path).toString("base64url") : "root";
@@ -122,9 +122,9 @@ export function azureConnector(sourceId: string, label: string, settings: AzureS
         for (const item of blobItems) {
           if (!item.name.startsWith(parent)) continue;
           const name = item.name.slice(parent.length);
-          const { contentLength, lastModified } = item.properties;
+          const { contentLength, lastModified, etag } = item.properties;
           if (META_NAME.test(name) && Number.isSafeInteger(contentLength) && lastModified) {
-            files.push({ id: encodePath(item.name.slice(prefix.length)), name, size: String(contentLength), modifiedTime: lastModified.toISOString() });
+            files.push({ id: encodePath(item.name.slice(prefix.length)), name, size: String(contentLength), modifiedTime: lastModified.toISOString(), revision: etag });
           }
         }
       }

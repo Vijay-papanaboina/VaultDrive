@@ -1,3 +1,4 @@
+import { MAX_ENCRYPTED_METADATA_BYTES } from "@/lib/metadata-limits";
 import { readStorageJson } from "@/lib/storage/server/body";
 import { StorageError } from "@/lib/storage/server/error";
 import { appOrigin, assertSameOrigin, NO_STORE, storageConnector, storageErrorResponse } from "@/lib/storage/server/request";
@@ -40,7 +41,7 @@ export async function POST(request: Request, { params }: Context) {
         throw new StorageError("Invalid opaque file ID.", 400);
       }
       return Response.json(await connector.beginMetadataUpload(
-        uploadId(data.folderId, 1380), uploadSize(data.encryptedMetaSize, 25 * 1024 * 1024), appOrigin(), data.opaqueId,
+        uploadId(data.folderId, 1380), uploadSize(data.encryptedMetaSize, MAX_ENCRYPTED_METADATA_BYTES), appOrigin(), data.opaqueId,
         data.checksum === undefined ? undefined : uploadChecksum(data.checksum),
       ), { headers: NO_STORE });
     }

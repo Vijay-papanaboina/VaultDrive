@@ -55,9 +55,11 @@ npm install
 
 #### Options
 * `--input`, `-i`: (Required) Input directory containing the original unencrypted files and their `.webp` thumbnails.
-* `--start-id`, `-s`: (Required) Starting integer ID for the encrypted files (increments globally).
+* `--start-id`, `-s`: (Required) Starting positive safe integer ID for encrypted output. IDs increment globally.
 * `--output`, `-o`: (Optional) Directory where the encrypted output structure is saved. If omitted, saves inside `encrypted/` subfolders within the input directory.
 * `--keys`, `-k`: Key derivation mode. Enter a passphrase to derive and output the Public Key (Recipient) and Private Key (Identity), then exit.
+
+The packager refuses to replace an existing payload or sidecar. It writes each pair to a staging directory and publishes the payload before the sidecar. Use an output filesystem that supports hard links.
 
 #### Usage Example
 ```bash

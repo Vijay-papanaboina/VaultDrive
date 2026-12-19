@@ -48,7 +48,7 @@ export function SearchView({ folderId }: SearchViewProps) {
     refetch,
     cancelDecryption,
     folderIdToPath,
-  } = useRecursiveMetaFiles(folderId, rootFolderName || undefined);
+  } = useRecursiveMetaFiles(isPathLoading ? "" : folderId, rootFolderName || undefined);
 
   // folderIdToPath built during BFS; used to give each file its correct subfolder path
   // Falls back to rootFolderName if a folderId isn't in the map yet (e.g. root itself)
@@ -57,7 +57,7 @@ export function SearchView({ folderId }: SearchViewProps) {
     return fid ? (folderIdToPath[fid] ?? rootFolderName) : rootFolderName;
   };
 
-  const isLoading = isCrawling || isPathLoading;
+  const isLoading = isPathLoading;
   const decryptPrompt = useDecryptionErrorPrompt({
     files,
     dismissedPassphraseError,
@@ -81,7 +81,7 @@ export function SearchView({ folderId }: SearchViewProps) {
           <div className="flex items-center gap-3">
             <BreadcrumbNav path={breadcrumbs} />
             <Badge variant="secondary" className="bg-violet-500/10 border border-violet-500/20 text-violet-400 font-mono text-[10px] uppercase tracking-wider rounded px-1.5 py-0.5">
-              Recursive Search Mode
+              Folder and subfolders
             </Badge>
           </div>
         )}
@@ -91,9 +91,9 @@ export function SearchView({ folderId }: SearchViewProps) {
         folderId={folderId}
         heading="Recursive Files"
         headingAccessory={
-          isDecrypting ? (
-            <span className="animate-pulse font-mono text-[10px] text-violet-400">
-              (Decrypting in background...)
+          isCrawling ? (
+            <span role="status" className="text-xs text-violet-300">
+              {isDecrypting ? "Decrypting files…" : "Checking folders…"}
             </span>
           ) : null
         }
@@ -104,7 +104,7 @@ export function SearchView({ folderId }: SearchViewProps) {
         relativePath={rootFolderName}
         getRelativePath={getRelativePath}
         onRefresh={refetch}
-        searchPlaceholder="Search recursive files..."
+        searchPlaceholder="Search this folder and subfolders…"
         emptyMessage={'No `.meta` files found recursively in this folder or its subfolders.'}
         noMatchesMessage={(query) => `No recursive files match "${query}".`}
         deferSortChange

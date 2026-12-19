@@ -12,7 +12,7 @@ All sensitive cryptographic operations, including passphrase-derived key creatio
 - **Global, Local, and Recursive Search**:
   - **In-Folder Search**: Real-time filtering within the current directory with space-insensitive matching.
   - **Recursive Folder Search**: Open any folder in recursive search mode to crawl its subfolders, aggregate `.meta` files, and browse the entire subtree in one view.
-  - **Global Fuzzy Search**: Instantly find any decrypted file across your entire drive structure via a global modal, powered by `Fuse.js` and React Query caching.
+  - **Loaded Files Search**: Use the global search dialog to find files already decrypted for the current source. Use recursive folder search to load a whole subtree.
 - **Performance Optimized**:
   - Heavy cryptographic decryption is offloaded to a dynamic browser Web Worker pool, with a shared client-side decryption pipeline used by both normal and recursive views.
   - Local search and sort use a dedicated browser worker so large decrypted folders stay responsive during reordering and filtering, with search inputs debounced (350ms) to avoid redundant computations.
@@ -50,9 +50,7 @@ Use Node.js 22.18 or newer for the app and local preview tests.
 
 1. **Install Dependencies**:
    ```bash
-   npm install
-   # or
-   pnpm install
+   pnpm install --frozen-lockfile
    ```
 
 2. **Setup Environment**:
@@ -73,9 +71,10 @@ Use Node.js 22.18 or newer for the app and local preview tests.
    Set `DATABASE_URL` to a real PostgreSQL connection, then run:
    ```bash
    pnpm db:migrate
-   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_storage_connections.sql
    ```
-   Run the storage migration after Better Auth creates its user table. Start or restart the development server, then sign in.
+   The command applies Better Auth's schema first, then runs pending storage SQL in order. It records applied files and their checksums in `vaultdrive_schema_migrations`. Existing databases get their initial storage schema checked before those files are recorded. Rerunning the command skips recorded files.
+
+   Run migrations as a deployment step before routing traffic to the new version. Use a direct PostgreSQL connection or a session-pooled connection for this command because it holds an advisory lock for the session. Keep applied migration files immutable and add a new numbered SQL file for each schema change. The runner owns the transaction for new files, so omit transaction wrappers.
 
 4. **Run the Development Server**:
    ```bash
@@ -85,18 +84,24 @@ Use Node.js 22.18 or newer for the app and local preview tests.
    ```
    The first development run or production build downloads and verifies the pinned Mozilla PDF.js generic viewer release. The app serves the resulting assets locally from `public/pdf-viewer`.
 
-5. Open [http://localhost:3000](http://localhost:3000) to sign in. From Sources choose **Connect Google Drive**, authorize the connection, and pick an existing VaultDrive folder or My Drive. Existing files stay in Drive and use the same VaultDrive passphrase.
+5. Open [http://localhost:3000](http://localhost:3000) to sign in. From Sources, choose **Connect storage**, select **Google Drive**, authorize the connection, and pick an existing VaultDrive folder or My Drive. Existing files stay in Drive and use the same VaultDrive passphrase.
 
-Deploy the frontend and backend together. In browser network tools, original payload GETs, preview Range requests, and upload chunk PUTs should target the connected provider. Session setup, metadata completion, and other control requests should target `/api/sources/{sourceId}/...`. See the [cloud storage plan](./docs/cloud-storage/README.md) for the connector architecture.
+### Verification
+
+Run `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build`. Set `VAULTDRIVE_STORAGE_TEST_DATABASE_URL` to a disposable PostgreSQL database and run `pnpm test:migrations` before `pnpm test:storage`. CI runs these checks with its own PostgreSQL service.
+
+### Deployment
+
+Deploy the frontend and backend together. In browser network tools, original payload GETs, preview Range requests, and upload chunk PUTs should target the connected provider. Session setup, metadata completion, and other control requests should target `/api/sources/{sourceId}/...`. See the [cloud storage guide](./docs/cloud-storage/README.md) for the connector architecture. Set `VAULTDRIVE_CSP_REPORT_ONLY=1` at build time to inspect trial content-policy violations in the browser console. No violation reports are collected by VaultDrive.
 
 ### Amazon S3 pilot
 
-VaultDrive can browse, preview, and download encrypted files from a private general purpose S3 bucket. To upload encrypted files, enable **Allow uploads** for the source after granting the role multipart permissions. Apply `migrations/002_s3_sources.sql` and `migrations/003_s3_uploads.sql` in order. See [Amazon S3 setup](./docs/cloud-storage/README.md#amazon-s3-pilot) for IAM, bucket CORS, and connection steps.
+VaultDrive can browse, preview, and download encrypted files from a private general purpose S3 bucket. To upload encrypted files, enable **Allow uploads** for the source after granting the role multipart permissions. Initialize the schema with `pnpm db:migrate`. See [Amazon S3 setup](./docs/cloud-storage/README.md#amazon-s3-pilot) for IAM, bucket CORS, and connection steps.
 
 ### Google Cloud Storage
 
-Apply `migrations/004_gcs_sources.sql` and configure the Vercel OIDC broker. From Sources, connect a private bucket for browsing, previews, and downloads. Uploads are optional and use the same browser-side encryption. See [Google Cloud Storage setup](./docs/cloud-storage/README.md#google-cloud-storage) for federation, IAM, and CORS.
+Run `pnpm db:migrate` and configure the Vercel OIDC broker. From Sources, connect a private bucket for browsing, previews, and downloads. Uploads are optional and use the same browser-side encryption. See [Google Cloud Storage setup](./docs/cloud-storage/README.md#google-cloud-storage) for federation, IAM, and CORS.
 
 ### Azure Blob Storage
 
-Apply `migrations/005_azure_sources.sql` and configure Vercel OIDC. Then connect a private container in Sources. See [Azure setup](./docs/cloud-storage/README.md#azure-blob-storage) for managed identity, Azure roles, and CORS.
+Run `pnpm db:migrate` and configure Vercel OIDC. Then connect a private container in Sources. See [Azure setup](./docs/cloud-storage/README.md#azure-blob-storage) for managed identity, Azure roles, and CORS.

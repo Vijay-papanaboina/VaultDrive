@@ -1,12 +1,12 @@
 import fs from "fs";
 import path from "path";
-import argon2 from "argon2";
+import { registerHooks } from "node:module";
 import { spawn } from "child_process";
+import assert from "node:assert/strict";
 
 
 // Core crypto libraries used to verify output
 import * as fflate from "fflate";
-import { bech32 } from "@scure/base";
 import { Decrypter } from "age-encryption";
 
 const TEST_DIR = path.resolve("./ignore/test-input");
@@ -33,33 +33,29 @@ const verificationState = {
   file4ExpectedThumb: ""
 };
 
-/**
- * Derive deterministic X25519 identity keypair matching the browser implementation.
- */
-async function deriveAgeIdentity(passphrase, email = TEST_EMAIL) {
-  const privateKeyBytes = await argon2.hash(passphrase, {
-    raw: true,
-    salt: Buffer.from(email),
-    timeCost: 3,
-    memoryCost: 65536,
-    hashLength: 32,
-    parallelism: 1,
-    type: argon2.argon2id,
-  });
-  return bech32.encodeFromBytes("AGE-SECRET-KEY-", privateKeyBytes).toUpperCase();
-}
+const root = new URL("../", import.meta.url);
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@/")) return { url: new URL(specifier.slice(2) + ".ts", root).href, shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
+});
+// Use the app's browser implementation to verify the CLI's encrypted output.
+const { deriveAgeIdentity } = await import("../lib/crypto.ts");
 
-async function runPackager(args) {
+async function runPackager(args, expectedFailureMessage = null) {
   return new Promise((resolve, reject) => {
     console.log(`\n🚀 Spawning vaultdrive-cli.mjs with args: ${args.join(" ")}`);
     const child = spawn("node", [
       "tools/vaultdrive-cli.mjs",
       "-e", TEST_EMAIL,
       ...args
-    ], { stdio: ["pipe", "pipe", "inherit"] });
+    ], { stdio: ["pipe", "pipe", "pipe"] });
 
+    let output = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (data) => {
+      output += data;
       process.stdout.write(data);
       if (data.includes("Enter encryption passphrase:") || data.includes("Enter passphrase to derive keys:")) {
         child.stdin.write(PASSPHRASE + "\n");
@@ -69,15 +65,65 @@ async function runPackager(args) {
         child.stdin.end();
       }
     });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (data) => {
+      output += data;
+      process.stderr.write(data);
+    });
 
     child.on("close", (code) => {
-      if (code === 0) {
+      if (expectedFailureMessage !== null) {
+        if (code !== 0 && output.includes(expectedFailureMessage)) {
+          resolve();
+        } else {
+          reject(new Error(`Packager did not fail with ${expectedFailureMessage}. Exit code: ${code}\n${output}`));
+        }
+      } else if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`Packager exited with code ${code}`));
+        reject(new Error(`Packager exited with code ${code}\n${output}`));
       }
     });
   });
+}
+
+async function verifyStartIdValidation() {
+  for (const invalidId of ["0", "-1", "1.5", "100junk", "9007199254740992"]) {
+    await runPackager([
+      "-i", TEST_DIR,
+      "-s", invalidId
+    ], "Error: --start-id must be a positive safe integer.");
+  }
+}
+
+async function verifyCollisionProtection() {
+  const outputDir = path.join(MIRROR_OUTPUT_DIR, ".");
+  const collisions = [
+    { id: 9000, existingExtension: "", marker: "preserve-existing-payload" },
+    { id: 9001, existingExtension: ".meta", marker: "preserve-existing-metadata" }
+  ];
+
+  for (const collision of collisions) {
+    const existingPath = path.join(outputDir, `${collision.id}${collision.existingExtension}`);
+    const companionExtension = collision.existingExtension ? "" : ".meta";
+    const companionPath = path.join(outputDir, `${collision.id}${companionExtension}`);
+    const marker = Buffer.from(collision.marker);
+    fs.writeFileSync(existingPath, marker, { flag: "wx" });
+
+    try {
+      await runPackager([
+        "-i", TEST_DIR,
+        "-o", MIRROR_OUTPUT_DIR,
+        "-s", String(collision.id)
+      ], "Refusing to overwrite existing output:");
+
+      assert.deepEqual(fs.readFileSync(existingPath), marker, "Existing output bytes must remain unchanged");
+      assert.equal(fs.existsSync(companionPath), false, "A failed package must not leave its companion output");
+    } finally {
+      fs.rmSync(existingPath, { force: true });
+      fs.rmSync(companionPath, { force: true });
+    }
+  }
 }
 
 async function verifyLevel(outputLevelDir, refLevelDir, testCases, identity) {
@@ -337,6 +383,8 @@ async function run() {
     console.log("==================================================");
     recreateCleanTestDir();
 
+    await verifyStartIdValidation();
+
     await runPackager([
       "-i", TEST_DIR,
       "-o", MIRROR_OUTPUT_DIR,
@@ -348,6 +396,7 @@ async function run() {
     verificationState.file4ExpectedThumb = "original-thumbn";
 
     await verifyAllLevels(MIRROR_OUTPUT_DIR, true);
+    await verifyCollisionProtection();
     console.log("🟢 Phase 1 (Mirror Mode) Passed.");
 
     // === PHASE 2: TEST IN-PLACE MODE (no -o flag) ===

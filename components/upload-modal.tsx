@@ -6,6 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { IMAGE_EXTS, inferMimeType } from "@/lib/crypto";
 import { type UploadItem, useFileUpload } from "@/components/file-upload-provider";
+import { MAX_METADATA_THUMBNAIL_BYTES, METADATA_THUMBNAIL_LIMIT_MESSAGE } from "@/lib/metadata-limits";
 import { useCrypto } from "@/hooks/use-crypto";
 
 interface UploadModalProps {
@@ -30,7 +31,7 @@ function uploadPhase(item: UploadItem): string {
     case "meta": return "Encrypting file details";
     case "encrypting":
     case "uploading": return "Encrypting and uploading";
-    case "retrying": return "Reconnecting to Drive";
+    case "retrying": return "Reconnecting to storage";
     case "finalizing": return "Finalizing encrypted upload";
     case "paused": return "Upload paused";
     case "complete": return "Upload complete";
@@ -129,8 +130,8 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
       setError("Preview must be an image file.");
       return;
     }
-    if (file.size > 25 * 1024 * 1024) {
-      setError("Preview must be 25 MB or smaller.");
+    if (file.size > MAX_METADATA_THUMBNAIL_BYTES) {
+      setError(METADATA_THUMBNAIL_LIMIT_MESSAGE);
       return;
     }
     setThumbnail(file);

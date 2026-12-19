@@ -1,3 +1,4 @@
+import { MAX_ENCRYPTED_METADATA_BYTES as MAX_METADATA_BYTES } from "@/lib/metadata-limits";
 import { createHash } from "node:crypto";
 import { gcsCorsRule } from "@/lib/storage/gcs-setup";
 import type { DriveFolder, DriveMetaFile } from "@/types";
@@ -8,7 +9,6 @@ import type { GcsSettings } from "./gcs-connections";
 import { gcsUploadMethods, verifyGcsUploads } from "./gcs-upload";
 import { safeObjectPath } from "./object-path";
 
-const MAX_METADATA_BYTES = 25 * 1024 * 1024;
 const META_NAME = /^\d{1,32}\.meta$/;
 
 function encodePath(path: string) {
@@ -26,7 +26,7 @@ function decodePath(id: string, prefix: string) {
 
 function listUrl(bucket: string, prefix: string) {
   const url = gcsObjectsUrl(bucket);
-  url.search = new URLSearchParams({ prefix, delimiter: "/", maxResults: "1000", fields: "prefixes,items(name,size,updated),nextPageToken" }).toString();
+  url.search = new URLSearchParams({ prefix, delimiter: "/", maxResults: "1000", fields: "prefixes,items(name,size,updated,generation),nextPageToken" }).toString();
   return url;
 }
 
@@ -111,7 +111,7 @@ export function gcsConnector(sourceId: string, label: string, settings: GcsSetti
           if (!item.name.startsWith(parent)) continue;
           const name = item.name.slice(parent.length);
           if (META_NAME.test(name) && /^\d+$/.test(item.size) && Number.isFinite(Date.parse(item.updated))) {
-            files.push({ id: encodePath(item.name.slice(prefix.length)), name, size: item.size, modifiedTime: item.updated });
+            files.push({ id: encodePath(item.name.slice(prefix.length)), name, size: item.size, modifiedTime: item.updated, revision: item.generation });
           }
         }
       }

@@ -118,6 +118,29 @@ export function revokeThumbnailUrls(files: ProgressiveMetaFile[]) {
   }
 }
 
+export function matchesMetadataRevision(cached: DriveMetaFile, current: DriveMetaFile) {
+  return cached.id === current.id && cached.name === current.name && cached.size === current.size &&
+    cached.modifiedTime === current.modifiedTime && cached.revision === current.revision;
+}
+
+export function reconcileMetadataCache<T extends DriveMetaFile>(
+  listing: T[],
+  cached: ProgressiveMetaFile[] = [],
+) {
+  const entries = new Map(cached.map((file) => [file.driveFile.id, file]));
+  const kept = new Set<ProgressiveMetaFile>();
+  const files = listing.map((file) => {
+    const match = entries.get(file.id);
+    if (!match || !match.decrypted || match.decryptError || !matchesMetadataRevision(match.driveFile, file)) {
+      return createPendingMetaFile(file);
+    }
+    kept.add(match);
+    return { ...match, driveFile: file };
+  });
+  revokeThumbnailUrls(cached.filter((file) => !kept.has(file)));
+  return files;
+}
+
 export async function decryptWithWorker(
   worker: Worker,
   fileId: string,

@@ -74,18 +74,8 @@ export const MetaCard = memo(
     return (
       <Card
         id={`meta-card-${driveFile.id}`}
-        role={isClickable ? "button" : undefined}
-        tabIndex={isClickable ? 0 : undefined}
-        onClick={isClickable ? onClick : undefined}
-        onKeyDown={(e) => {
-          if (isClickable && (e.key === "Enter" || e.key === " ")) {
-            onClick();
-          }
-        }}
-        className={`group flex flex-col overflow-hidden transition-all duration-200 ${
-          isClickable
-            ? "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            : "select-none"
+        className={`group relative flex flex-col overflow-hidden transition-all duration-200 ${
+          !isClickable ? "select-none" : ""
         } ${
           isSelected
             ? "border-violet-500 bg-violet-600/5 shadow-md shadow-violet-500/5"
@@ -93,10 +83,10 @@ export const MetaCard = memo(
         }`}
       >
         {/* Thumbnail or Skeleton/Error */}
-        <div className="relative aspect-video w-full overflow-hidden bg-black/30">
+        <div className="pointer-events-none relative aspect-video w-full overflow-hidden bg-black/30">
           {/* Selection Checkbox Overlay */}
           {isSelectionMode && (
-            <div className="absolute left-2.5 top-2.5 z-10">
+            <div aria-hidden="true" className="absolute left-2.5 top-2.5 z-10">
               <div
                 className={`flex h-5 w-5 items-center justify-center rounded-full border transition-all ${
                   isSelected
@@ -108,30 +98,6 @@ export const MetaCard = memo(
               </div>
             </div>
           )}
-
-          {(decrypted && !decryptError) || meta.status === "error" ? (
-            <div className="absolute right-2.5 top-2.5 z-10 flex gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-              {decrypted && !decryptError && (
-                <>
-                  {previewType && <MediaPreviewButton target={{ metaFileId: driveFile.id, displayName: details?.name ?? originalFileName, originalFileName, mimeType: previewType.mime, expectedSize: previewSize }} />}
-                  <FileDownloadButton
-                    target={{
-                      metaFileId: driveFile.id,
-                      fallbackName: details?.name ?? originalFileName,
-                      expectedSize:
-                        details?.extra?.size_bytes !== undefined
-                          ? Number(details.extra.size_bytes)
-                          : Number(driveFile.size),
-                    }}
-                    className=""
-                  />
-                </>
-              )}
-              <FileDeleteButton
-                target={{ driveFile, displayName: details?.name ?? originalFileName }}
-              />
-            </div>
-          ) : null}
 
           {meta.status === "pending" || meta.status === "downloading" ? (
             <Skeleton className="h-full w-full rounded-none" />
@@ -179,7 +145,7 @@ export const MetaCard = memo(
         </div>
 
         {/* Content */}
-        <div className="flex flex-1 flex-col gap-2.5 p-3">
+        <div className="pointer-events-none flex flex-1 flex-col gap-2.5 p-3">
           {/* Filename */}
           <h3
             className="truncate font-mono text-xs font-medium text-foreground"
@@ -277,6 +243,51 @@ export const MetaCard = memo(
             })()
           ) : null}
         </div>
+
+        {isClickable && (
+          <button
+            type="button"
+            onClick={onClick}
+            aria-label={
+              isSelectionMode
+                ? `${isSelected ? "Deselect" : "Select"} ${details?.name ?? originalFileName}`
+                : `View details for ${details?.name ?? originalFileName}`
+            }
+            className="absolute inset-0 z-10 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <span className="sr-only">
+              {isSelectionMode
+                ? isSelected
+                  ? "Deselect file"
+                  : "Select file"
+                : "View details"}
+            </span>
+          </button>
+        )}
+
+        {(decrypted && !decryptError) || meta.status === "error" ? (
+          <div className="absolute right-2.5 top-2.5 z-20 flex gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+            {decrypted && !decryptError && (
+              <>
+                {previewType && <MediaPreviewButton target={{ metaFileId: driveFile.id, displayName: details?.name ?? originalFileName, originalFileName, mimeType: previewType.mime, expectedSize: previewSize }} />}
+                <FileDownloadButton
+                  target={{
+                    metaFileId: driveFile.id,
+                    fallbackName: details?.name ?? originalFileName,
+                    expectedSize:
+                      details?.extra?.size_bytes !== undefined
+                        ? Number(details.extra.size_bytes)
+                        : Number(driveFile.size),
+                  }}
+                  className=""
+                />
+              </>
+            )}
+            <FileDeleteButton
+              target={{ driveFile, displayName: details?.name ?? originalFileName }}
+            />
+          </div>
+        ) : null}
       </Card>
     );
   },

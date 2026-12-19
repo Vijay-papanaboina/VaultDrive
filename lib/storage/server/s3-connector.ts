@@ -1,3 +1,4 @@
+import { MAX_ENCRYPTED_METADATA_BYTES as MAX_METADATA_BYTES } from "@/lib/metadata-limits";
 import { safeObjectPath } from "./object-path";
 import { createHash } from "node:crypto";
 import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
@@ -10,7 +11,6 @@ import { expectedBucketOwner, getS3Access, s3Error } from "./s3-access";
 import type { S3Settings } from "./s3-connections";
 import { s3UploadMethods } from "./s3-upload";
 
-const MAX_METADATA_BYTES = 25 * 1024 * 1024;
 const MAX_LIST_PAGES = 100;
 const PRESIGNED_SECONDS = 180;
 
@@ -107,6 +107,7 @@ export function s3Connector(sourceId: string, label: string, settings: S3Setting
               name,
               size: String(item.Size),
               modifiedTime: item.LastModified.toISOString(),
+              revision: item.ETag,
             });
           }
         }

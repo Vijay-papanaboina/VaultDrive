@@ -13,6 +13,7 @@ export interface DriveMetaFile {
   size: string;
   modifiedTime: string;
   createdTime?: string;
+  revision?: string;
 }
 
 /**

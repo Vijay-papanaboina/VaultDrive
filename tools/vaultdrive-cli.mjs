@@ -4,6 +4,7 @@ import path from "path";
 import argon2 from "argon2";
 import readline from "readline";
 import { Writable, Readable } from "stream";
+import { pipeline } from "stream/promises";
 
 
 // Load ES module dependencies from root
@@ -192,16 +193,16 @@ async function main() {
     process.exit(0);
   }
 
-  // 3. Normal packaging run — check required flags
+  // 3. Normal packaging run: check required flags
   if (!inputDir || !startIdStr) {
     console.error("Error: Missing required arguments for encryption packaging. --input (-i) and --start-id (-s) are required.");
     printUsage();
     process.exit(1);
   }
 
-  let currentId = parseInt(startIdStr, 10);
-  if (isNaN(currentId)) {
-    console.error("Error: --start-id must be a valid integer.");
+  const currentId = Number(startIdStr);
+  if (!/^\d+$/.test(startIdStr) || !Number.isSafeInteger(currentId) || currentId <= 0) {
+    console.error("Error: --start-id must be a positive safe integer.");
     process.exit(1);
   }
 
@@ -255,7 +256,7 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
     const stat = fs.statSync(fullPath);
     if (stat.isDirectory()) {
       // Ignore directory named 'encrypted'
-      if (item === "encrypted") continue;
+      if (item === "encrypted" || item.startsWith(".vaultdrive-cli-")) continue;
       // Also ignore standard ignorable directories
       if (item === ".git" || item === "node_modules" || item === ".next") continue;
       dirs.push(fullPath);
@@ -312,7 +313,17 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
       const origSize = origStat.size;
 
       const currentId = state.currentId;
+      if (!Number.isSafeInteger(currentId) || currentId <= 0) {
+        throw new Error("The next output ID is outside the positive safe integer range.");
+      }
       console.log(`[ID ${currentId}] Processing pair in ${path.relative(inputDir, currentDir) || "."}: ${origFile} <-> ${imageFile} (${(origSize / 1024).toFixed(1)} KB)`);
+
+      const metaFileName = `${currentId}.meta`;
+      const metaPath = path.join(targetOutputDir, metaFileName);
+      const payloadFileName = `${currentId}`;
+      const payloadPath = path.join(targetOutputDir, payloadFileName);
+      assertOutputPathAvailable(payloadPath);
+      assertOutputPathAvailable(metaPath);
 
       // 1. Create details JSON
       const details = {
@@ -340,12 +351,7 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
       enc.addRecipient(recipient);
       const encryptedBytes = await enc.encrypt(zipData);
 
-      // 5. Output file as <ID>.meta
-      const metaFileName = `${currentId}.meta`;
-      const metaPath = path.join(targetOutputDir, metaFileName);
-      fs.writeFileSync(metaPath, encryptedBytes);
-
-      // 5b. Encrypt single-pass combined stream: [4-byte len] + [filename] + [file contents] -> age -> <ID>
+      // 5. Encrypt single-pass combined stream: [4-byte len] + [filename] + [file contents] -> age -> <ID>
       const filenameBytes = Buffer.from(origFile, "utf8");
       const lenBuffer = Buffer.alloc(4);
       lenBuffer.writeUInt32BE(filenameBytes.length, 0);
@@ -366,16 +372,40 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
       const encryptedWebStream = await payloadEnc.encrypt(webCombinedStream);
       const nodeEncryptedReadStream = Readable.fromWeb(encryptedWebStream);
 
-      const payloadFileName = `${currentId}`;
-      const payloadPath = path.join(targetOutputDir, payloadFileName);
-      const writeStream = fs.createWriteStream(payloadPath);
+      const stagingDir = fs.mkdtempSync(path.join(targetOutputDir, ".vaultdrive-cli-"));
+      const stagedMetaPath = path.join(stagingDir, metaFileName);
+      const stagedPayloadPath = path.join(stagingDir, payloadFileName);
+      let payloadPublished = false;
+      let metaPublished = false;
 
-      await new Promise((resolve, reject) => {
-        nodeEncryptedReadStream.pipe(writeStream);
-        writeStream.on("finish", resolve);
-        nodeEncryptedReadStream.on("error", reject);
-        writeStream.on("error", reject);
-      });
+      try {
+        fs.writeFileSync(stagedMetaPath, encryptedBytes, { flag: "wx" });
+        await pipeline(
+          nodeEncryptedReadStream,
+          fs.createWriteStream(stagedPayloadPath, { flags: "wx" })
+        );
+
+        // Hard links publish each complete staged file without replacing an existing path.
+        publishWithoutOverwrite(stagedPayloadPath, payloadPath);
+        payloadPublished = true;
+        publishWithoutOverwrite(stagedMetaPath, metaPath);
+        metaPublished = true;
+      } catch (error) {
+        if (payloadPublished && !metaPublished) {
+          try {
+            unlinkIfSameFile(stagedPayloadPath, payloadPath);
+            payloadPublished = false;
+          } catch (cleanupError) {
+            throw new AggregateError(
+              [error, cleanupError],
+              `Failed to publish metadata and roll back payload ${payloadPath}`
+            );
+          }
+        }
+        throw error;
+      } finally {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
 
       state.currentId++;
     }
@@ -384,6 +414,40 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
   // Recursively process directories
   for (const dir of dirs) {
     await processDir(dir, inputDir, resolvedOutputDir, recipient, state);
+  }
+}
+
+function assertOutputPathAvailable(outputPath) {
+  try {
+    fs.lstatSync(outputPath);
+    throw new Error(`Refusing to overwrite existing output: ${outputPath}`);
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
+function publishWithoutOverwrite(stagedPath, outputPath) {
+  try {
+    fs.linkSync(stagedPath, outputPath);
+  } catch (error) {
+    if (error.code === "EEXIST") {
+      throw new Error(`Refusing to overwrite existing output: ${outputPath}`);
+    }
+    throw error;
+  }
+}
+
+function unlinkIfSameFile(stagedPath, outputPath) {
+  const stagedStat = fs.statSync(stagedPath);
+  const publishedStat = fs.lstatSync(outputPath);
+  if (
+    publishedStat.isFile() &&
+    stagedStat.dev === publishedStat.dev &&
+    stagedStat.ino === publishedStat.ino
+  ) {
+    fs.unlinkSync(outputPath);
   }
 }
 

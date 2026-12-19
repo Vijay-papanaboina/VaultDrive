@@ -152,7 +152,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
           <DialogHeader className="pr-6">
             <DialogTitle className="text-lg font-semibold flex items-center gap-2">
               <Search className="h-5 w-5 text-foreground" />
-              Global Search (Cached Files)
+              Search loaded files
             </DialogTitle>
           </DialogHeader>
 
@@ -161,7 +161,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               type="text"
-              placeholder="Search decrypted filenames across visited folders... (e.g. database)"
+              placeholder="Search filenames loaded in this vault…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="pl-9 h-10 w-full bg-white/5 border-white/10 focus-visible:border-white/50 focus-visible:ring-0 placeholder:text-muted-foreground/50 font-mono text-sm"
@@ -175,7 +175,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
               <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
                 <Archive className="h-10 w-10 text-muted-foreground/30" />
                 <div>
-                  <p className="font-medium text-muted-foreground">No cached files</p>
+                  <p className="font-medium text-muted-foreground">No loaded files</p>
                   <p className="mt-1 text-xs text-muted-foreground/50 max-w-md">
                     Open some folders to load and decrypt files first. Search only queries decrypted files stored in memory.
                   </p>
@@ -184,7 +184,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
             ) : !searchQuery.trim() ? (
               <div className="flex flex-col items-center justify-center gap-2 py-16 text-center text-muted-foreground/60">
                 <Search className="h-8 w-8 opacity-40" />
-                <p className="text-sm">Start typing to search {allFiles.length} cached file{allFiles.length === 1 ? "" : "s"}...</p>
+                <p className="text-sm">Start typing to search {allFiles.length} loaded file{allFiles.length === 1 ? "" : "s"}...</p>
               </div>
             ) : searchResults.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
@@ -192,7 +192,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
                 <div>
                   <p className="font-medium text-muted-foreground">No matches found</p>
                   <p className="mt-1 text-xs text-muted-foreground/50">
-                    No decrypted file matches &quot;{searchQuery}&quot; in your cache.
+                    No loaded files match &quot;{searchQuery}&quot;.
                   </p>
                 </div>
               </div>

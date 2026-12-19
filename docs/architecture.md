@@ -125,5 +125,5 @@ sequenceDiagram
 Searching requires local decryption of the encrypted `.meta` files.
 1. When folders are browsed, the client decrypts `.meta` files and caches the output in React Query.
 2. The normal folder view and recursive search view both reuse the same local browser shell for search, sorting, refresh, and `MetaGrid` rendering.
-3. The recursive search page first crawls subfolders client-side, fetches each folder's `.meta` list, then feeds the aggregated file set into the same decryption/render pipeline used by the normal folder page.
+3. The recursive search page discovers subfolders and fetches their metadata in bounded batches, showing results while it works. Both folder views reuse decrypted entries only when their provider revision and listing fields still match.
 4. The `GlobalSearchModal` utilizes `Fuse.js` to execute real-time, space-insensitive fuzzy matching across the decrypted React Query memory cache.

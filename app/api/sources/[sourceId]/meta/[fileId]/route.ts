@@ -1,3 +1,4 @@
+import { MAX_ENCRYPTED_METADATA_BYTES } from "@/lib/metadata-limits";
 import { readBoundedRequestBody } from "@/lib/bounded-request-body";
 import { readStorageJson } from "@/lib/storage/server/body";
 import { StorageError } from "@/lib/storage/server/error";
@@ -23,7 +24,7 @@ export async function PUT(request: Request, { params }: Context) {
     const connector = await storageConnector(request, sourceId);
     const contentType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
     if (contentType !== "application/octet-stream") throw new StorageError("Send encrypted metadata as application/octet-stream.", 415);
-    const content = await readBoundedRequestBody(request, 25 * 1024 * 1024);
+    const content = await readBoundedRequestBody(request, MAX_ENCRYPTED_METADATA_BYTES);
     if (!content.byteLength) throw new StorageError("Encrypted metadata is empty.", 400);
     const file = await connector.updateMetadata(fileId, content, request.headers.get("if-unmodified-since") ?? undefined);
     return Response.json({ file }, { headers: NO_STORE });

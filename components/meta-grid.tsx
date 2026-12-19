@@ -9,7 +9,7 @@ import { useCrypto } from "@/hooks/use-crypto";
 import type { ProgressiveMetaFile, DecryptedMeta } from "@/types";
 import { ChevronLeft, ChevronRight, FileX, KeyRound, RotateCcw } from "lucide-react";
 import { useSelection } from "@/components/selection-provider";
-import { revokeThumbnailUrls } from "@/lib/meta-decryption";
+import { matchesMetadataRevision, revokeThumbnailUrls } from "@/lib/meta-decryption";
 import { useFileDelete } from "@/components/file-delete-provider";
 
 interface MetaGridProps {
@@ -127,10 +127,10 @@ function PaginationControls({ page, totalPages, startIndex, endIndex, totalFiles
 
 export function MetaGrid({ files, isLoading, error, relativePath, getRelativePath }: MetaGridProps) {
   const [selected, setSelected] = useState<DecryptedMeta | null>(null);
-  const [savedOverrides, setSavedOverrides] = useState<Record<string, ProgressiveMetaFile>>({});
+  const [savedOverrides, setSavedOverrides] = useState<Record<string, { file: ProgressiveMetaFile; before: ProgressiveMetaFile["driveFile"] }>>({});
   const [page, setPage] = useState(1);
   const gridRef = useRef<HTMLDivElement | null>(null);
-  const savedOverridesRef = useRef<Record<string, ProgressiveMetaFile>>({});
+  const savedOverridesRef = useRef<Record<string, { file: ProgressiveMetaFile; before: ProgressiveMetaFile["driveFile"] }>>({});
   const { clearPassphrase, registerSensitiveCleanup } = useCrypto();
   const { isSelectionMode, isFileSelected, toggleFileSelection } = useSelection();
   const { deletedMetaFileIds } = useFileDelete();
@@ -141,7 +141,11 @@ export function MetaGrid({ files, isLoading, error, relativePath, getRelativePat
   );
 
   const displayedFiles = useMemo(
-    () => visibleFiles.map((file) => savedOverrides[file.driveFile.id] ?? file),
+    () => visibleFiles.map((file) => {
+      const override = savedOverrides[file.driveFile.id];
+      return override && (matchesMetadataRevision(override.before, file.driveFile) ||
+        matchesMetadataRevision(override.file.driveFile, file.driveFile)) ? override.file : file;
+    }),
     [visibleFiles, savedOverrides]
   );
 
@@ -156,11 +160,15 @@ export function MetaGrid({ files, isLoading, error, relativePath, getRelativePat
     const next = { ...savedOverridesRef.current };
     let changed = false;
     const urlsToRevoke = new Set<string>();
-    for (const id of Object.keys(next)) {
-      if (!deletedMetaFileIds.has(id)) continue;
+    const latest = new Map(files.map((file) => [file.driveFile.id, file]));
+    for (const [id, override] of Object.entries(next)) {
+      const current = latest.get(id);
+      const stale = current && !matchesMetadataRevision(override.before, current.driveFile) &&
+        !matchesMetadataRevision(override.file.driveFile, current.driveFile);
+      if (!deletedMetaFileIds.has(id) && !stale) continue;
       changed = true;
-      const thumbnailUrl = next[id].thumbnailUrl;
-      if (thumbnailUrl) urlsToRevoke.add(thumbnailUrl);
+      const { thumbnailUrl } = override.file;
+      if (thumbnailUrl && thumbnailUrl !== current?.thumbnailUrl) urlsToRevoke.add(thumbnailUrl);
       delete next[id];
     }
     if (changed) {
@@ -168,10 +176,10 @@ export function MetaGrid({ files, isLoading, error, relativePath, getRelativePat
       setSavedOverrides(next);
     }
     for (const url of urlsToRevoke) URL.revokeObjectURL(url);
-  }, [deletedMetaFileIds, selected]);
+  }, [deletedMetaFileIds, files, selected]);
 
   const clearSensitiveState = useCallback(() => {
-    revokeThumbnailUrls(Object.values(savedOverridesRef.current));
+    revokeThumbnailUrls(Object.values(savedOverridesRef.current).map(({ file }) => file));
     savedOverridesRef.current = {};
     setSelected(null);
     setSavedOverrides({});
@@ -336,15 +344,18 @@ export function MetaGrid({ files, isLoading, error, relativePath, getRelativePat
           const updated = {
             ...savedOverridesRef.current,
             [next.driveFile.id]: {
-              driveFile: next.driveFile,
-              originalFileName: next.originalFileName,
-              decrypted: true,
-              status: "decrypted" as const,
-              details: next.details,
-              thumbnailBytes: next.thumbnailBytes,
-              thumbnailFilename: next.thumbnailFilename,
-              thumbnailMimeType: next.thumbnailMimeType,
-              thumbnailUrl: next.thumbnailUrl,
+              before: savedOverridesRef.current[next.driveFile.id]?.before ?? selected?.driveFile ?? next.driveFile,
+              file: {
+                driveFile: next.driveFile,
+                originalFileName: next.originalFileName,
+                decrypted: true,
+                status: "decrypted" as const,
+                details: next.details,
+                thumbnailBytes: next.thumbnailBytes,
+                thumbnailFilename: next.thumbnailFilename,
+                thumbnailMimeType: next.thumbnailMimeType,
+                thumbnailUrl: next.thumbnailUrl,
+              },
             },
           };
           savedOverridesRef.current = updated;

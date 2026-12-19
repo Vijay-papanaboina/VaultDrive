@@ -2,14 +2,14 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Shield, Lock, CheckSquare, Download, Clipboard, Check, Trash2, Search, KeyRound, Files, List, Loader2, AlertCircle, Upload, RotateCcw, Pause, Play, Clock3 } from "lucide-react";
+import { Shield, Lock, CheckSquare, Download, Clipboard, Check, Trash2, Search, KeyRound, Files, List, Loader2, AlertCircle } from "lucide-react";
 import { useFileDelete } from "@/components/file-delete-provider";
 import { UserMenu } from "@/components/user-menu";
 import { useSelection } from "@/components/selection-provider";
 import { useCrypto } from "@/hooks/use-crypto";
-import { useFileDownload, type DownloadStage } from "@/components/file-download-provider";
+import { useFileDownload } from "@/components/file-download-provider";
 import { GlobalSearchModal } from "@/components/global-search-modal";
-import { useFileUpload } from "@/components/file-upload-provider";
+import { TransferCenter } from "@/components/transfer-center";
 import { useStorageSource } from "@/hooks/use-storage-source";
 import { storageBrowsePath } from "@/lib/storage-paths";
 import {
@@ -19,18 +19,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-
-function formatDownloadBytes(bytes: number): string {
-  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = -1;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
-}
 
 export function DriveHeader() {
   const source = useStorageSource();
@@ -42,20 +30,8 @@ export function DriveHeader() {
     clearSelection,
     exportFilesList,
   } = useSelection();
-  const { hasPassphrase, setIsGateOpen } = useCrypto();
-  const {
-    batch,
-    downloadItems,
-    downloadSelected,
-    pauseDownload,
-    resumeDownload,
-    continueDownload,
-    discardDownload,
-    restartDownload,
-    clearDownloadHistory,
-    downloadSettings,
-  } = useFileDownload();
-  const { uploadItems, resumeUpload, cancelUpload, clearUploadHistory } = useFileUpload();
+  const { hasPassphrase, setIsGateOpen, clearPassphrase } = useCrypto();
+  const { batch, downloadSelected, downloadSettings } = useFileDownload();
 
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isDownloadChoiceOpen, setIsDownloadChoiceOpen] = useState(false);
@@ -65,46 +41,9 @@ export function DriveHeader() {
     failed: Array<{ filename: string; error: string }>;
   } | null>(null);
   const [isBatchResultOpen, setIsBatchResultOpen] = useState(false);
-  const [isDownloadsOpen, setIsDownloadsOpen] = useState(false);
-  const [downloadActionError, setDownloadActionError] = useState<string | null>(null);
-  const [isUploadsOpen, setIsUploadsOpen] = useState(false);
-  const [uploadHistoryError, setUploadHistoryError] = useState<string | null>(null);
-  const [resumeTarget, setResumeTarget] = useState<string | null>(null);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [rcloneRemote, setRcloneRemote] = useState("mygdrive:");
   const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  const downloadList = Object.values(downloadItems).sort(
-    (a, b) => b.startedAt - a.startedAt
-  );
-  const uploadList = Object.values(uploadItems).sort((a, b) => b.startedAt - a.startedAt);
-
-  const handleResumeFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    const id = resumeTarget;
-    event.target.value = "";
-    setResumeTarget(null);
-    if (!file || !id) return;
-    await resumeUpload(id, file).catch(() => undefined);
-  };
-
-  const handleClearUploadHistory = async () => {
-    setUploadHistoryError(null);
-    try {
-      await clearUploadHistory();
-    } catch {
-      setUploadHistoryError("Upload history could not be cleared.");
-    }
-  };
-
-  const handleClearDownloadHistory = async () => {
-    setDownloadActionError(null);
-    try {
-      await clearDownloadHistory();
-    } catch {
-      setDownloadActionError("Download history could not be cleared. Try again.");
-    }
-  };
 
   const handleExport = () => {
     if (source.readOnly) return;
@@ -194,6 +133,16 @@ export function DriveHeader() {
             <div className="flex flex-wrap items-center gap-2">
               {hasPassphrase && (
                 <button
+                  type="button"
+                  onClick={() => clearPassphrase()}
+                  className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-white/10 hover:text-foreground"
+                >
+                  <Lock className="size-3.5" />
+                  Lock vault
+                </button>
+              )}
+              {hasPassphrase && (
+                <button
                   onClick={() => setIsGateOpen(true)}
                   className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-white/10 hover:text-foreground transition-all cursor-pointer"
                 >
@@ -207,7 +156,7 @@ export function DriveHeader() {
                 className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-white/10 hover:text-foreground transition-all cursor-pointer"
               >
                 <Search className="h-3.5 w-3.5" />
-                <span>Search</span>
+                <span>Search loaded files</span>
               </button>
 
               {selectedFiles.length > 0 && (
@@ -251,33 +200,7 @@ export function DriveHeader() {
                 </>
               )}
 
-              {downloadList.length > 0 && (
-                <button
-                  onClick={() => setIsDownloadsOpen(true)}
-                  className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-all hover:bg-white/10 hover:text-foreground cursor-pointer"
-                >
-                  {batch?.active ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5" />
-                  )}
-                  <span>
-                    {batch?.active
-                      ? `Downloads ${batch.completed}/${batch.total}`
-                      : `Downloads (${downloadList.length})`}
-                  </span>
-                </button>
-              )}
-
-              {source.canUpload && uploadList.length > 0 && (
-                <button
-                  onClick={() => setIsUploadsOpen(true)}
-                  className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-all hover:bg-white/10 hover:text-foreground cursor-pointer"
-                >
-                  {uploadList.some((item) => ["preparing", "meta", "encrypting", "uploading", "retrying"].includes(item.stage)) ? <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" /> : <Upload className="h-3.5 w-3.5" />}
-                  <span>Uploads ({uploadList.length})</span>
-                </button>
-              )}
+              <TransferCenter />
 
               <button
                 onClick={toggleSelectionMode}
@@ -359,182 +282,6 @@ export function DriveHeader() {
           </div>
         </DialogContent>
       </Dialog>
-
-      <Dialog open={isDownloadsOpen} onOpenChange={setIsDownloadsOpen}>
-        <DialogContent className="max-w-lg border-white/10 bg-[#0f0f13]/95 text-foreground backdrop-blur-2xl">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-lg font-semibold">
-              <Download className="h-5 w-5 text-emerald-400" />
-              Downloads
-            </DialogTitle>
-            <DialogDescription className="text-muted-foreground text-xs">
-              Up to {downloadSettings.parallelDownloads} files run at once, with {downloadSettings.requestsPerDownload} ordered range requests per file. Decrypted chunks go straight to disk when your browser supports direct file access.
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="mt-2 max-h-[55vh] space-y-2 overflow-y-auto pr-1 custom-scrollbar">
-            {downloadList.map((item) => {
-              const progress = item.expectedSize && item.expectedSize > 0
-                ? Math.min(100, (item.bytesWritten / item.expectedSize) * 100)
-                : item.stage === "complete"
-                  ? 100
-                  : 0;
-              const stageLabels: Record<DownloadStage, string> = {
-                queued: "Queued",
-                paused: "Paused",
-                resolving: "Preparing",
-                downloading: "Downloading encrypted payload",
-                streaming: "Decrypting and writing stream",
-                finalizing: "Finalizing file",
-                complete: "Complete",
-                failed: "Failed",
-              };
-              const stageLabel = stageLabels[item.stage];
-
-              return (
-                <div
-                  key={item.metaFileId}
-                  className="rounded-xl border border-white/8 bg-white/3 p-3"
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="mt-0.5 shrink-0">
-                      {item.stage === "complete" ? (
-                        <Check className="h-4 w-4 text-emerald-400" />
-                      ) : item.stage === "failed" ? (
-                        <AlertCircle className="h-4 w-4 text-amber-400" />
-                      ) : item.stage === "paused" ? (
-                        <Pause className="h-4 w-4 text-muted-foreground" />
-                      ) : item.stage === "queued" ? (
-                        <Clock3 className="h-4 w-4 text-muted-foreground" />
-                      ) : (
-                        <Loader2 className="h-4 w-4 animate-spin text-violet-400" />
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="truncate text-sm font-medium" title={item.filename}>
-                          {item.filename}
-                        </p>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {item.stage === "paused" && (
-                            <button
-                              type="button"
-                              onClick={() => resumeDownload(item.metaFileId)}
-                              aria-label={`Resume download ${item.filename}`}
-                              title={`Resume ${item.filename}`}
-                              className="rounded-md p-1 text-emerald-300 transition-colors hover:bg-emerald-400/10 hover:text-emerald-200"
-                            >
-                              <Play className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                          {["queued", "resolving", "downloading", "streaming"].includes(item.stage) && (
-                            <button
-                              type="button"
-                              onClick={() => pauseDownload(item.metaFileId)}
-                              aria-label={`Pause download ${item.filename}`}
-                              title={`Pause ${item.filename}`}
-                              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground"
-                            >
-                              <Pause className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                          {item.stage === "failed" && item.canContinue && (
-                            <button
-                              type="button"
-                              onClick={() => { void continueDownload(item.metaFileId).catch((error: unknown) => setDownloadActionError(error instanceof Error ? error.message : "Download could not continue.")); }}
-                              aria-label={`Continue download ${item.filename}`}
-                              title={`Continue ${item.filename}`}
-                              className="rounded-md p-1 text-emerald-300 transition-colors hover:bg-emerald-400/10 hover:text-emerald-200"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                          {item.stage === "failed" && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => { void restartDownload({ metaFileId: item.metaFileId, fallbackName: item.filename, expectedSize: item.expectedSize }).catch((error: unknown) => setDownloadActionError(error instanceof Error ? error.message : "Download could not restart.")); }}
-                                aria-label={`Discard and restart download ${item.filename}`}
-                                title={`Discard and restart ${item.filename}`}
-                                className="rounded-md p-1 text-amber-200 transition-colors hover:bg-amber-400/10 hover:text-amber-100"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => { void discardDownload(item.metaFileId).catch((error: unknown) => setDownloadActionError(error instanceof Error ? error.message : "Download could not be discarded.")); }}
-                                aria-label={`Discard download ${item.filename}`}
-                                title={`Discard ${item.filename}`}
-                                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                      <div className="mt-1 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
-                        <span>{stageLabel}</span>
-                        {item.expectedSize ? (
-                          <span>{formatDownloadBytes(item.bytesWritten)} / {formatDownloadBytes(item.expectedSize)}</span>
-                        ) : item.bytesWritten > 0 ? (
-                          <span>{formatDownloadBytes(item.bytesWritten)}</span>
-                        ) : null}
-                      </div>
-                      <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/10">
-                        {item.stage === "streaming" && !item.expectedSize ? (
-                          <div className="h-full w-1/3 animate-pulse rounded-full bg-violet-400" />
-                        ) : (
-                          <div
-                            className={`h-full rounded-full transition-[width] duration-300 ${item.stage === "failed" ? "bg-amber-400" : "bg-emerald-400"}`}
-                            style={{ width: `${progress}%` }}
-                          />
-                        )}
-                      </div>
-                      {item.error && (
-                        <p className="mt-1.5 text-[11px] text-amber-200/80">{item.error}</p>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="mt-2 flex justify-end">
-            <button
-              type="button"
-              onClick={() => void handleClearDownloadHistory()}
-              className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Clear history
-            </button>
-          </div>
-          {downloadActionError && <p role="alert" className="mt-2 text-xs text-amber-200">{downloadActionError}</p>}
-        </DialogContent>
-      </Dialog>
-
-      {source.canUpload && (
-      <Dialog open={isUploadsOpen} onOpenChange={setIsUploadsOpen}>
-        <DialogContent className="max-w-lg border-white/10 bg-[#0f0f13]/95 text-foreground backdrop-blur-2xl">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-lg font-semibold"><Upload className="h-5 w-5 text-emerald-400" />Uploads</DialogTitle>
-            <DialogDescription className="text-xs text-muted-foreground">Upload sessions are memory-only. Reload, reopen, or lock the vault ends the ability to resume. Clearing history does not delete uploaded files.</DialogDescription>
-          </DialogHeader>
-          <input type="file" className="hidden" id="resume-upload-source" onChange={handleResumeFile} />
-          <div className="mt-2 max-h-[55vh] space-y-2 overflow-y-auto pr-1 custom-scrollbar">
-            {uploadList.map((item) => {
-              const active = ["preparing", "meta", "encrypting", "uploading", "retrying", "finalizing"].includes(item.stage);
-              const progress = item.encryptedSize ? Math.min(100, item.bytesUploaded / item.encryptedSize * 100) : 0;
-              const label = item.stage === "preparing" ? "Preparing encryption" : item.stage === "meta" ? "Uploading encrypted metadata" : item.stage === "encrypting" ? "Encrypting stream" : item.stage === "uploading" ? "Uploading encrypted stream" : item.stage === "retrying" ? "Checking upload resume point" : item.stage === "finalizing" ? "Finalizing encrypted upload" : item.stage === "paused" ? "Paused - choose source to resume" : item.stage === "complete" ? "Complete" : "Failed - choose source to resume";
-              return <div key={item.id} className="rounded-xl border border-white/8 bg-white/3 p-3"><div className="flex items-start gap-3"><div className="mt-0.5">{item.stage === "complete" ? <Check className="h-4 w-4 text-emerald-400" /> : item.stage === "failed" ? <AlertCircle className="h-4 w-4 text-amber-400" /> : active ? <Loader2 className="h-4 w-4 animate-spin text-violet-400" /> : <Pause className="h-4 w-4 text-muted-foreground" />}</div><div className="min-w-0 flex-1"><div className="flex items-center justify-between gap-2"><p className="truncate text-sm font-medium">{item.filename}</p>{item.resumable && !active && <button type="button" onClick={() => { setResumeTarget(item.id); document.getElementById("resume-upload-source")?.click(); }} className="text-[11px] text-emerald-300 hover:text-emerald-200"><RotateCcw className="mr-1 inline h-3 w-3" />Resume</button>}</div><div className="mt-1 flex justify-between gap-3 text-[11px] text-muted-foreground"><span>{label}</span><span>{formatDownloadBytes(item.bytesUploaded)} / {formatDownloadBytes(item.encryptedSize)}</span></div><div className="mt-2 h-1 overflow-hidden rounded-full bg-white/10"><div className={`h-full rounded-full transition-[width] duration-300 ${item.stage === "failed" ? "bg-amber-400" : "bg-emerald-400"}`} style={{ width: `${progress}%` }} /></div>{item.error && <p className="mt-1.5 text-[11px] text-amber-200/80">{item.error}</p>} {item.resumable && !active && <button type="button" onClick={() => void cancelUpload(item.id)} className="mt-2 text-[11px] text-muted-foreground hover:text-red-300">{source.readOnly ? "Cancel unfinished upload" : "Cancel and remove encrypted pair"}</button>}</div></div></div>;
-            })}
-          </div>
-          {uploadHistoryError && <p role="alert" className="mt-2 text-xs text-amber-200">{uploadHistoryError}</p>}
-          <div className="mt-2 flex justify-end"><button type="button" onClick={() => void handleClearUploadHistory()} className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-muted-foreground hover:bg-white/10 hover:text-foreground">Clear completed and failed</button></div>
-        </DialogContent>
-      </Dialog>
-      )}
 
       <Dialog open={isBatchResultOpen} onOpenChange={setIsBatchResultOpen}>
         <DialogContent className="max-w-md border-white/10 bg-[#0f0f13]/95 text-foreground backdrop-blur-2xl">

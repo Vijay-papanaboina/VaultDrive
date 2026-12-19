@@ -5,14 +5,17 @@ import { unzipSync, zipSync, type UnzipFileInfo } from "fflate";
 import { bech32 } from "@scure/base";
 import type { MetaDetails } from "@/types";
 import { argon2id } from "hash-wasm";
+import {
+  MAX_ENCRYPTED_METADATA_BYTES as MAX_META_ARCHIVE_BYTES,
+  MAX_METADATA_DETAILS_BYTES as MAX_META_DETAILS_BYTES,
+  MAX_METADATA_THUMBNAIL_BYTES as MAX_META_THUMBNAIL_BYTES,
+  METADATA_THUMBNAIL_LIMIT_MESSAGE,
+} from "@/lib/metadata-limits";
 
 export { inferMimeType } from "@/lib/preview-file-type";
 
 export const IMAGE_EXTS = /\.(webp|jpg|jpeg|png|gif|avif|bmp|svg)$/i;
-const MAX_META_ARCHIVE_BYTES = 25 * 1024 * 1024;
 const MAX_META_ARCHIVE_ENTRIES = 2;
-const MAX_META_DETAILS_BYTES = 1024 * 1024;
-const MAX_META_THUMBNAIL_BYTES = MAX_META_ARCHIVE_BYTES - MAX_META_DETAILS_BYTES;
 const UNSAFE_ARCHIVE_ENTRY_NAME = /[\\/\u0000-\u001f\u007f]/;
 function getMimeType(filename: string): string {
   const ext = filename.split(".").pop()?.toLowerCase() ?? "";
@@ -223,9 +226,12 @@ export async function encryptMetaZip(
   identity: string,
   input: MetaArchiveInput
 ): Promise<Uint8Array> {
-  const archive: Record<string, Uint8Array> = {
-    "details.json": new TextEncoder().encode(JSON.stringify(input.details, null, 2)),
-  };
+  const details = new TextEncoder().encode(JSON.stringify(input.details, null, 2));
+  if (details.byteLength > MAX_META_DETAILS_BYTES) throw new Error("File details exceed 1 MiB.");
+  if ((input.thumbnailBytes?.byteLength ?? 0) > MAX_META_THUMBNAIL_BYTES) {
+    throw new Error(METADATA_THUMBNAIL_LIMIT_MESSAGE);
+  }
+  const archive: Record<string, Uint8Array> = { "details.json": details };
 
   if (input.thumbnailBytes && input.thumbnailFilename) {
     archive[safeArchiveFilename(input.thumbnailFilename)] = input.thumbnailBytes;
@@ -235,7 +241,11 @@ export async function encryptMetaZip(
   const recipient = await identityToRecipient(identity);
   const encrypter = new Encrypter();
   encrypter.addRecipient(recipient);
-  return encrypter.encrypt(zipBytes);
+  const encrypted = await encrypter.encrypt(zipBytes);
+  if (encrypted.byteLength > MAX_META_ARCHIVE_BYTES) {
+    throw new Error("Encrypted metadata exceeds 25 MiB. Reduce the thumbnail or file details.");
+  }
+  return encrypted;
 }
 
 /**

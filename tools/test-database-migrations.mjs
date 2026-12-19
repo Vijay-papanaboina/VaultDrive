@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { Client } from "pg";
+import { runStorageMigrations } from "./migrate-database.mjs";
+
+const url = process.env.VAULTDRIVE_STORAGE_TEST_DATABASE_URL;
+assert.ok(url, "Set VAULTDRIVE_STORAGE_TEST_DATABASE_URL to a disposable test database.");
+
+for (const index of [0, 1]) {
+  const result = spawnSync(process.execPath, ["tools/migrate-database.mjs"], {
+    env: { ...process.env, DATABASE_URL: url },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  if (index === 1) assert.match(result.stdout, /up to date/);
+}
+
+const client = new Client({ connectionString: url });
+const schema = `legacy_${randomUUID().replaceAll("-", "")}`;
+const scratch = await mkdtemp(join(tmpdir(), "vaultdrive-migration-test-"));
+const migrations = pathToFileURL(scratch + "/");
+await cp(new URL("../migrations/", import.meta.url), scratch, { recursive: true });
+await client.connect();
+try {
+  await client.query(`CREATE SCHEMA ${schema}`);
+  await client.query(`SET search_path TO ${schema}`);
+  await client.query('CREATE TABLE "user" (id text PRIMARY KEY)');
+  // Simulate an existing site that applied the first storage migration by hand.
+  await client.query(await readFile(new URL("001_storage_connections.sql", migrations), "utf8"));
+  const id = randomUUID();
+  await client.query('INSERT INTO "user" (id) VALUES ($1)', [id]);
+  await client.query("INSERT INTO storage_connections (id, owner_id, provider, label, google_subject, credential) VALUES ($1, $2, 'google-drive', 'Existing vault', 'subject', 'fixture')", [randomUUID(), id]);
+  assert.equal((await runStorageMigrations(client, migrations)).length, 5);
+  assert.equal((await client.query("SELECT label FROM storage_connections")).rows[0].label, "Existing vault");
+  assert.deepEqual(await runStorageMigrations(client, migrations), []);
+
+  const forward = new URL("006_fixture.sql", migrations);
+  await writeFile(forward, "CREATE TABLE rollback_probe (id integer); SELECT * FROM nonexistent_fixture;");
+  await assert.rejects(runStorageMigrations(client, migrations));
+  const { rows } = await client.query("SELECT to_regclass('rollback_probe') AS probe");
+  assert.equal(rows[0].probe, null);
+  await writeFile(forward, "CREATE TABLE rollback_probe (id integer);");
+  assert.deepEqual(await runStorageMigrations(client, migrations), ["006_fixture.sql"]);
+
+  await writeFile(forward, "-- changed after application\nCREATE TABLE rollback_probe (id integer);");
+  await assert.rejects(runStorageMigrations(client, migrations), /history does not match/);
+  console.log("PASS migration bootstrapping, legacy adoption, rerun, rollback, and checksum validation");
+} finally {
+  try {
+    await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+  } finally {
+    await client.end();
+    await rm(scratch, { recursive: true, force: true });
+  }
+}

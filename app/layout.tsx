@@ -14,10 +14,10 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "VaultDrive: Encrypted Drive Viewer",
+  title: "VaultDrive: Encrypted Cloud Storage Viewer",
   description:
-    "Browse your age-encrypted Google Drive files with metadata and requested file downloads decrypted entirely in your browser.",
-  keywords: ["encrypted", "google drive", "age encryption", "privacy", "metadata viewer"],
+    "Browse encrypted files from Google Drive and connected object storage sources. Metadata and requested files are decrypted entirely in your browser.",
+  keywords: ["encrypted storage", "google drive", "amazon s3", "google cloud storage", "azure blob storage", "privacy"],
 };
 
 export default function RootLayout({

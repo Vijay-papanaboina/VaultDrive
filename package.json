@@ -7,7 +7,11 @@
     "build": "node tools/prepare-pdf-viewer.mjs && next build",
     "start": "next start",
     "lint": "eslint",
-    "db:migrate": "pnpm dlx auth@1.6.23 migrate --config lib/auth.ts --yes"
+    "db:migrate": "node tools/migrate-database.mjs",
+    "typecheck": "next typegen && tsc --noEmit",
+    "test": "node tools/test-s3-preview-transport.mjs && node tools/test-memory-preview.mjs && node tools/test-cli.mjs",
+    "test:migrations": "node tools/test-database-migrations.mjs",
+    "test:storage": "node tools/test-storage-connections.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1192.0",
@@ -21,7 +25,7 @@
     "@tanstack/react-query": "^5.101.2",
     "@vercel/oidc": "^6.0.4",
     "age-encryption": "^0.3.0",
-    "argon2": "^0.45.0",
+    "argon2": "^0.45.3",
     "better-auth": "^1.6.23",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -51,5 +55,9 @@
     "eslint-config-next": "16.3.4",
     "tailwindcss": "^4",
     "typescript": "^5"
-  }
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "packageManager": "pnpm@12.28.0"
 }

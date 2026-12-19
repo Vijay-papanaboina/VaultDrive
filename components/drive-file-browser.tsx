@@ -72,7 +72,7 @@ export function DriveFileBrowser({
 
   return (
     <section className="space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
             {heading}
@@ -88,7 +88,7 @@ export function DriveFileBrowser({
                 placeholder={searchPlaceholder}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="h-8 w-72 rounded-lg border border-white/10 bg-white/5 pl-8 pr-7 font-mono text-xs text-foreground placeholder:text-muted-foreground/40 transition-all focus:border-white/50 focus:outline-none focus:ring-0"
+                className="h-8 w-40 rounded-lg sm:w-72 border border-white/10 bg-white/5 pl-8 pr-7 font-mono text-xs text-foreground placeholder:text-muted-foreground/40 transition-all focus:border-white/50 focus:outline-none focus:ring-0"
               />
               {searchQuery && (
                 <button
@@ -152,21 +152,23 @@ export function DriveFileBrowser({
             >
               <ArrowUpDown className="h-3.5 w-3.5" />
             </Button>
-            <Button
-              id="refresh-meta-btn"
-              variant="outline"
-              size="default"
-              className="h-8 cursor-pointer gap-1.5 border-white/10 bg-white/5 text-muted-foreground hover:bg-white/10 hover:text-foreground"
-              disabled={isListLoading || isDecrypting}
-              onClick={onRefresh}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Refresh
-            </Button>
           </div>
         )}
+        <Button
+          id="refresh-meta-btn"
+          variant="outline"
+          size="default"
+          className="h-8 cursor-pointer gap-1.5 border-white/10 bg-white/5 text-muted-foreground hover:bg-white/10 hover:text-foreground"
+          disabled={isListLoading || isDecrypting}
+          onClick={onRefresh}
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          Refresh
+        </Button>
+
       </div>
 
+      {visibleFiles.length > 0 && error && <p role="alert" className="rounded-lg border border-amber-400/25 p-3 text-sm text-amber-200">{error}</p>}
       {!showMetaSection ? (
         <div className="rounded-xl border border-white/8 bg-white/3 py-12 text-center">
           <p className="text-sm text-muted-foreground">{emptyMessage}</p>
@@ -185,7 +187,7 @@ export function DriveFileBrowser({
         <MetaGrid
           files={sortedFiles}
           isLoading={isListLoading}
-          error={error}
+          error={visibleFiles.length ? null : error}
           relativePath={relativePath}
           getRelativePath={getRelativePath}
         />

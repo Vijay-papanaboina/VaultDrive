@@ -78,7 +78,7 @@ The UI is broken down into specific interactive client components ensuring optim
 6. `SearchView`:
    - Mounts on `/sources/[sourceId]/browse/[folderId]/search`.
    - Fetches breadcrumbs for the root folder.
-   - Uses `useRecursiveMetaFiles` to crawl subfolders using a client-side Breadth-First Search (BFS) algorithm, aggregate all `.meta` files, then pass the result into `DriveFileBrowser`.
+   - Uses `useRecursiveMetaFiles` to discover and list folders in bounded breadth-first batches. Results appear progressively as each batch decrypts.
 
 7. `DecryptionErrorDialog`:
    - Shared modal used by both `FolderView` and `SearchView`.

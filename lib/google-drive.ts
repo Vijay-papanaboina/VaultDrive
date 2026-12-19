@@ -1,3 +1,4 @@
+import { MAX_ENCRYPTED_METADATA_BYTES as MAX_META_BYTES } from "@/lib/metadata-limits";
 import type { DriveFolder, DriveMetaFile, DriveListResponse } from "@/types";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
@@ -37,7 +38,6 @@ const VAULTDRIVE_AWAITING_PAYLOAD = "awaiting-payload";
 const VAULTDRIVE_CREATING_PAYLOAD = "creating-payload";
 const VAULTDRIVE_PENDING = "pending";
 const VAULTDRIVE_COMPLETED = "completed";
-const MAX_META_BYTES = 25 * 1024 * 1024;
 const DRIVE_FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
 const activePayloadSessionCreations = new Map<string, Map<string, Promise<PayloadUploadSession>>>();
 
@@ -122,15 +122,15 @@ export async function listMetaFiles(
   signal?: AbortSignal
 ): Promise<DriveMetaFile[]> {
   const q = `'${escapeDriveQueryValue(folderId)}' in parents and fileExtension = 'meta' and trashed = false`;
-  const files = await listAll(accessToken, q, "id,name,size,modifiedTime,createdTime,appProperties", signal) as Array<DriveMetaFile & {
+  const files = await listAll(accessToken, q, "id,name,size,modifiedTime,createdTime,version,appProperties", signal) as Array<DriveMetaFile & {
+    version?: string;
     appProperties?: Record<string, string>;
   }>;
   return files
     .filter((file) => file.appProperties?.[VAULTDRIVE_UPLOAD_STATE_PROPERTY] !== VAULTDRIVE_UPLOADING_META)
-    .map((file) => {
-      delete file.appProperties;
-      return file;
-    });
+    .map(({ id, name, size, modifiedTime, createdTime, version }) => ({
+      id, name, size, modifiedTime, createdTime, revision: version,
+    }));
 }
 
 function parseMetaByteLength(
@@ -246,7 +246,7 @@ export async function updateFileContent(
 
   const url = new URL(`${DRIVE_UPLOAD_API}/files/${encodeURIComponent(fileId)}`);
   url.searchParams.set("uploadType", "media");
-  url.searchParams.set("fields", "id,name,size,modifiedTime,createdTime");
+  url.searchParams.set("fields", "id,name,size,modifiedTime,createdTime,version");
 
   const response = await fetch(url.toString(), {
     method: "PATCH",
@@ -267,7 +267,8 @@ export async function updateFileContent(
     );
   }
 
-  return (await response.json()) as DriveMetaFile;
+  const { version, ...updated } = await response.json() as DriveMetaFile & { version?: string };
+  return { ...updated, revision: version };
 }
 
 function driveUploadUrl(path: string, params: Record<string, string> = {}): string {

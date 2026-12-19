@@ -47,7 +47,7 @@ export function useDecryptionErrorPrompt({
   }
 
   return {
-    isOpen,
+    isOpen: isOpen && hasDecryptionErrors,
     setIsOpen,
     dismiss,
     reenter,

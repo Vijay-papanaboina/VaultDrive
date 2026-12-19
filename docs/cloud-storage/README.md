@@ -21,7 +21,7 @@ Sources now opens after identity-only sign-in. Users connect Drive through separ
 
 ## Amazon S3 pilot
 
-1. Apply `002_s3_sources.sql` and `003_s3_uploads.sql` after `001_storage_connections.sql`. Set `VAULTDRIVE_AWS_PRINCIPAL_ARN` to VaultDrive's AWS broker role ARN. On Vercel, VaultDrive exchanges the deployment's OIDC token for temporary broker credentials using `sts:AssumeRoleWithWebIdentity`. The broker then calls `sts:AssumeRole` with the source's External ID to access the customer role. This uses Vercel Functions and requires no AWS access keys. Other hosts can use the AWS SDK default credential provider chain. [AWS SDK credential providers](https://docs.aws.amazon.com/sdk-for-javascript/v3/developer-guide/setting-credentials-node.html)
+1. Run `pnpm db:migrate`. Set `VAULTDRIVE_AWS_PRINCIPAL_ARN` to VaultDrive's AWS broker role ARN. On Vercel, VaultDrive exchanges the deployment's OIDC token for temporary broker credentials using `sts:AssumeRoleWithWebIdentity`. The broker then calls `sts:AssumeRole` with the source's External ID to access the customer role. This uses Vercel Functions and requires no AWS access keys. Other hosts can use the AWS SDK default credential provider chain. [AWS SDK credential providers](https://docs.aws.amazon.com/sdk-for-javascript/v3/developer-guide/setting-credentials-node.html)
 
    For a production Vercel deployment:
 
@@ -99,7 +99,7 @@ Configure an S3 lifecycle rule to abort incomplete multipart uploads under the v
 
 ## Google Cloud Storage
 
-Apply `migrations/004_gcs_sources.sql` after the preceding migrations. This connector uses Vercel OIDC, Google Workload Identity Federation, and short-lived service account impersonation. The deployment and user setup use different service accounts. VaultDrive stores connection identifiers and upload progress, while tokens and resumable URLs stay in memory.
+Run `pnpm db:migrate`. This connector uses Vercel OIDC, Google Workload Identity Federation, and short-lived service account impersonation. The deployment and user setup use different service accounts. VaultDrive stores connection identifiers and upload progress, while tokens and resumable URLs stay in memory.
 
 ### One-time Vercel deployment setup
 
@@ -137,7 +137,7 @@ The connector browses the existing numeric payload and `.meta` pairs. Signed rea
 
 ## Azure Blob Storage
 
-Apply `migrations/005_azure_sources.sql` after the preceding storage migrations. Enable Vercel OIDC Federation with the **Team** issuer. Configure the exact Vercel team slug and production project name and redeploy.
+Run `pnpm db:migrate`. Enable Vercel OIDC Federation with the **Team** issuer. Configure the exact Vercel team slug and production project name and redeploy.
 
 ```dotenv
 VAULTDRIVE_AZURE_VERCEL_TEAM=<VERCEL_TEAM_SLUG>

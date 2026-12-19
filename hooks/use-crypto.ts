@@ -5,6 +5,7 @@ import React, {
   createContext,
   useContext,
   useRef,
+  useEffect,
   useState,
   ReactNode,
 } from "react";
@@ -33,29 +34,34 @@ const CryptoContext = createContext<CryptoContextValue | null>(null);
 export function CryptoProvider({ children }: { children: ReactNode }) {
   const { data: session } = useSession();
   // useRef keeps the derived private identity key in memory only — never written to storage
-  const identityRef = useRef<string | null>(null);
+  const identityRef = useRef<{ userId: string; key: string } | null>(null);
   const passphraseOperationRef = useRef(0);
   // useState for reactivity (so UI re-renders when passphrase is set/cleared)
-  const [hasPassphrase, setHasPassphrase] = useState(false);
+  const [unlockedUserId, setUnlockedUserId] = useState<string | null>(null);
+  const userId = session?.user.id;
+  const email = session?.user.email;
+  const expiresAt = session?.session.expiresAt;
+  const hasPassphrase = Boolean(userId && unlockedUserId === userId);
   const [keyVersion, setKeyVersion] = useState(0);
   const [passphraseError, setPassphraseError] = useState<string | null>(null);
   const [dismissedPassphraseError, setDismissedPassphraseError] = useState(false);
   const [isGateOpen, setIsGateOpen] = useState(false);
   const cleanupRef = useRef(new Set<() => void | Promise<void>>());
 
-  async function runSensitiveCleanups() {
-    await Promise.allSettled(Array.from(cleanupRef.current, (cleanup) => cleanup()));
-  }
+  const runSensitiveCleanups = useCallback(async () => {
+    const pending = Array.from(cleanupRef.current, async (cleanup) => cleanup());
+    await Promise.allSettled(pending);
+  }, []);
 
-  function getPassphrase() {
-    return identityRef.current;
-  }
+  const getPassphrase = useCallback(() => {
+    const current = identityRef.current;
+    return userId && current?.userId === userId ? current.key : null;
+  }, [userId]);
 
   async function setPassphrase(pw: string) {
     const operation = ++passphraseOperationRef.current;
-    const email = session?.user?.email;
-    if (!email) {
-      throw new Error("Cannot set passphrase without an authenticated user email session.");
+    if (!userId || !email || !expiresAt || new Date(expiresAt).getTime() <= Date.now()) {
+      throw new Error("Sign in again before unlocking the vault.");
     }
     const identity = await deriveAgeIdentity(pw, email);
     if (operation !== passphraseOperationRef.current) {
@@ -66,8 +72,8 @@ export function CryptoProvider({ children }: { children: ReactNode }) {
     if (operation !== passphraseOperationRef.current) {
       throw new DOMException("Passphrase entry cancelled", "AbortError");
     }
-    identityRef.current = identity;
-    setHasPassphrase(true);
+    identityRef.current = { userId, key: identity };
+    setUnlockedUserId(userId);
     setKeyVersion((version) => version + 1);
     setPassphraseError(null);
     setDismissedPassphraseError(false);
@@ -78,11 +84,11 @@ export function CryptoProvider({ children }: { children: ReactNode }) {
     passphraseOperationRef.current += 1;
   }, []);
 
-  function clearPassphrase(errorMsg?: string) {
+  const clearPassphrase = useCallback((errorMsg?: string) => {
     passphraseOperationRef.current += 1;
-    void runSensitiveCleanups();
     identityRef.current = null;
-    setHasPassphrase(false);
+    void runSensitiveCleanups();
+    setUnlockedUserId(null);
     setKeyVersion((version) => version + 1);
     setIsGateOpen(false);
     if (typeof errorMsg === "string") {
@@ -90,7 +96,21 @@ export function CryptoProvider({ children }: { children: ReactNode }) {
     } else {
       setPassphraseError(null);
     }
-  }
+  }, [runSensitiveCleanups]);
+
+  useEffect(() => {
+    return () => {
+      if (userId) clearPassphrase();
+    };
+  }, [userId, clearPassphrase]);
+
+  useEffect(() => {
+    if (!expiresAt) return;
+    const deadline = new Date(expiresAt).getTime();
+    if (!Number.isFinite(deadline)) return;
+    const timeout = setTimeout(() => clearPassphrase(), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timeout);
+  }, [expiresAt, clearPassphrase]);
 
   const registerSensitiveCleanup = useCallback((cleanup: () => void | Promise<void>) => {
     cleanupRef.current.add(cleanup);

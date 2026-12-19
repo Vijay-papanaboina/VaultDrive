@@ -6,13 +6,13 @@ import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
 import { fetchMetaBytes, fetchMetaList } from "@/lib/drive-client";
 import {
-  createPendingMetaFile,
   createResolvedMetaFile,
   decryptWithWorker,
   DOWNLOAD_CONCURRENCY,
   markUndecryptedFilesStopped,
   replaceMetaFile,
   revokeThumbnailUrls,
+  reconcileMetadataCache,
   sortDriveFilesNewestFirst,
 } from "@/lib/meta-decryption";
 import type { ProgressiveMetaFile, DriveMetaFile, DecryptionStatus } from "@/types";
@@ -78,7 +78,6 @@ export function useMetaFiles(
     setDecryptError(null);
     setDismissedPassphraseError(false);
     queryClient.removeQueries({ queryKey: ["meta-list", folderId] });
-    queryClient.removeQueries({ queryKey: ["decrypted-folder", folderId] });
     queryClient.removeQueries({ queryKey: ["subfolders", folderId] });
     setRefreshKey((k) => k + 1);
   }, [queryClient, folderId, setDecryptError, setRefreshKey, setDismissedPassphraseError]);
@@ -216,35 +215,8 @@ export function useMetaFiles(
     }
 
     async function processDecryption() {
-      // Check if we already have decrypted files in cache for this folder
       const cached = queryClient.getQueryData<ProgressiveMetaFile[]>(decryptedQueryKey);
-      if (cached && cached.length === filesToDecrypt.length && cached.every((f) => f.decrypted)) {
-        const validatedCached = cached.map((f) => {
-          if (f.decrypted && f.thumbnailBytes && !f.thumbnailUrl) {
-            const blob = new Blob([f.thumbnailBytes as unknown as BlobPart], {
-              type: f.thumbnailMimeType ?? "image/webp",
-            });
-            f.thumbnailUrl = URL.createObjectURL(blob);
-          }
-          return f;
-        });
-        setFiles(validatedCached);
-        setIsDecrypting(false);
-        return;
-      }
-
-      // Reconcile cached files by ID before seeding
-      const cachedById = new Map(cached?.map((file) => [file.driveFile.id, file]));
-      const currentFiles = filesToDecrypt.map(createPendingMetaFile).map((file) => {
-        const match = cachedById.get(file.driveFile.id);
-        if (match && match.decrypted && match.thumbnailBytes && !match.thumbnailUrl) {
-          const blob = new Blob([match.thumbnailBytes as unknown as BlobPart], {
-            type: match.thumbnailMimeType ?? "image/webp",
-          });
-          match.thumbnailUrl = URL.createObjectURL(blob);
-        }
-        return match ?? file;
-      });
+      const currentFiles = reconcileMetadataCache(filesToDecrypt, cached);
 
       setFiles(currentFiles);
       queryClient.setQueryData(decryptedQueryKey, currentFiles);

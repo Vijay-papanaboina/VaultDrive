@@ -15,17 +15,36 @@ registerHooks({
   },
 });
 
-const [{ downloadMemoryPreview }, { getPreviewFileType }, settings, age, { argon2id }, { bech32 }] = await Promise.all([
+const [
+  { downloadMemoryPreview },
+  { getPreviewFileType },
+  settings,
+  age,
+  { argon2id },
+  { bech32 },
+  { matchesMetadataRevision, reconcileMetadataCache },
+  { decryptMetaZip, encryptMetaZip },
+  metadataLimits,
+] = await Promise.all([
   import("../lib/memory-preview-download.ts"),
   import("../lib/preview-file-type.ts"),
   import("../lib/download-settings.ts"),
   import("age-encryption"),
   import("hash-wasm"),
   import("@scure/base"),
+  import("../lib/meta-decryption.ts"),
+  import("../lib/crypto.ts"),
+  import("../lib/metadata-limits.ts"),
 ]);
 
 const { Encrypter, identityToRecipient } = age;
 const { DEFAULT_DOWNLOAD_SETTINGS, parseDownloadSettings, isPreviewSizeSettingValue } = settings;
+const {
+  MAX_ENCRYPTED_METADATA_BYTES,
+  MAX_METADATA_DETAILS_BYTES,
+  MAX_METADATA_THUMBNAIL_BYTES,
+  METADATA_THUMBNAIL_LIMIT_MESSAGE,
+} = metadataLimits;
 const MIB = 1024 * 1024;
 const TEST_FILE_NAME = "preview-fixture.bin";
 const IDENTITY = bech32.encodeFromBytes(
@@ -101,6 +120,135 @@ function checkPreviewSettings() {
   assert.equal(isPreviewSizeSettingValue("imagePreviewMiB", 51), false);
   assert.equal(isPreviewSizeSettingValue("audioPreviewMiB", 200), true);
   assert.equal(isPreviewSizeSettingValue("audioPreviewMiB", 201), false);
+}
+
+function makeCachedMetaFile(driveFile, thumbnailUrl, extra = {}) {
+  return {
+    driveFile,
+    originalFileName: driveFile.name.replace(/\.meta$/i, ""),
+    decrypted: true,
+    status: "decrypted",
+    details: { name: driveFile.name },
+    thumbnailUrl,
+    ...extra,
+  };
+}
+
+function testMetadataCacheReconciliation() {
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+  const revokedUrls = [];
+  URL.revokeObjectURL = (url) => revokedUrls.push(url);
+
+  try {
+    const cachedDriveFile = {
+      id: "revision-file",
+      name: "revision-file.meta",
+      size: "1200",
+      modifiedTime: "2026-12-19T00:00:00.000Z",
+      revision: "provider-revision-1",
+    };
+    const cached = makeCachedMetaFile(cachedDriveFile, "blob:retained-thumbnail");
+    const unchanged = { ...cachedDriveFile };
+    assert.equal(matchesMetadataRevision(cachedDriveFile, unchanged), true);
+    const retained = reconcileMetadataCache([unchanged], [cached])[0];
+    assert.notStrictEqual(retained, cached, "reconciliation should return an updated immutable cache entry");
+    assert.deepEqual(retained.driveFile, unchanged);
+    assert.equal(retained.thumbnailUrl, cached.thumbnailUrl);
+    assert.deepEqual(revokedUrls, [], "a matching metadata revision should retain its thumbnail URL");
+
+    const changedRevision = { ...cachedDriveFile, revision: "provider-revision-2" };
+    assert.equal(changedRevision.size, cachedDriveFile.size, "the provider revision fixture keeps the same size");
+    assert.equal(matchesMetadataRevision(cachedDriveFile, changedRevision), false);
+    const refreshed = reconcileMetadataCache([changedRevision], [cached]);
+    assert.equal(refreshed[0].decrypted, false, "changed provider revisions must be decrypted again");
+    assert.equal(refreshed[0].status, "pending");
+    assert.deepEqual(revokedUrls, ["blob:retained-thumbnail"], "obsolete thumbnail URLs should be revoked");
+
+    revokedUrls.length = 0;
+    const oldFiles = [
+      makeCachedMetaFile({ id: "old-a", name: "old-a.meta", size: "1", modifiedTime: "t1", revision: "r1" }, "blob:old-a"),
+      makeCachedMetaFile({ id: "old-b", name: "old-b.meta", size: "2", modifiedTime: "t2", revision: "r2" }, "blob:old-b"),
+    ];
+    const sameCountNewListing = [
+      { id: "new-a", name: "new-a.meta", size: "1", modifiedTime: "t1", revision: "r1" },
+      { id: "new-b", name: "new-b.meta", size: "2", modifiedTime: "t2", revision: "r2" },
+    ];
+    const replacedIds = reconcileMetadataCache(sameCountNewListing, oldFiles);
+    assert.equal(replacedIds.length, oldFiles.length, "the listing and cache should have the same count");
+    assert.deepEqual(replacedIds.map((file) => file.driveFile.id), ["new-a", "new-b"]);
+    assert.ok(replacedIds.every((file) => !file.decrypted && file.status === "pending"));
+    assert.deepEqual(revokedUrls, ["blob:old-a", "blob:old-b"]);
+
+    revokedUrls.length = 0;
+    const failedCache = makeCachedMetaFile(
+      unchanged,
+      "blob:failed-thumbnail",
+      { status: "error", decryptError: "previous decryption failed" },
+    );
+    const retry = reconcileMetadataCache([unchanged], [failedCache]);
+    assert.notStrictEqual(retry[0], failedCache, "failed decrypted entries must not be reused");
+    assert.equal(retry[0].decrypted, false);
+    assert.equal(retry[0].status, "pending");
+    assert.equal("decryptError" in retry[0], false);
+    assert.deepEqual(revokedUrls, ["blob:failed-thumbnail"]);
+  } finally {
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  }
+}
+
+async function testMetadataLimitsAndRoundTrip() {
+  assert.equal(MAX_METADATA_THUMBNAIL_BYTES, 24 * MIB);
+  assert.equal(MAX_METADATA_DETAILS_BYTES, MIB);
+  assert.equal(MAX_ENCRYPTED_METADATA_BYTES, 25 * MIB);
+
+  const originalFetch = globalThis.fetch;
+  let networkCalls = 0;
+  globalThis.fetch = async () => {
+    networkCalls += 1;
+    throw new Error("metadata validation must finish before network access");
+  };
+
+  try {
+    await assert.rejects(
+      encryptMetaZip(IDENTITY, {
+        details: { name: "large-thumbnail.bin" },
+        thumbnailBytes: new Uint8Array(MAX_METADATA_THUMBNAIL_BYTES + 1),
+        thumbnailFilename: "large.webp",
+      }),
+      new RegExp(METADATA_THUMBNAIL_LIMIT_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    );
+    assert.equal(networkCalls, 0, "oversized thumbnail rejection should precede network access");
+
+    await assert.rejects(
+      encryptMetaZip(IDENTITY, {
+        details: { name: "large-details.bin", extra: { text: "x".repeat(MAX_METADATA_DETAILS_BYTES) } },
+        thumbnailBytes: null,
+        thumbnailFilename: null,
+      }),
+      /File details exceed 1 MiB\./,
+    );
+    assert.equal(networkCalls, 0, "oversized details rejection should precede network access");
+
+    const details = {
+      name: "ordinary-fixture.bin",
+      description: "metadata round trip",
+      extra: { size_bytes: 321, category: "fixture" },
+    };
+    const thumbnailBytes = Uint8Array.from([0, 1, 2, 127, 128, 254, 255]);
+    const encrypted = await encryptMetaZip(IDENTITY, {
+      details,
+      thumbnailBytes,
+      thumbnailFilename: "preview.png",
+    });
+    const decrypted = await decryptMetaZip(IDENTITY, encrypted);
+    assert.deepEqual(decrypted.details, details);
+    assert.equal(decrypted.thumbnailFilename, "preview.png");
+    assert.equal(decrypted.thumbnailMimeType, "image/png");
+    assert.deepEqual(decrypted.thumbnailBytes, thumbnailBytes);
+    assert.equal(networkCalls, 0, "local ZIP and age metadata encryption should not access the network");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 async function createAgePayload(content) {
@@ -280,8 +428,10 @@ async function testCorruptCiphertext() {
 
 checkFileTypes();
 checkPreviewSettings();
+testMetadataCacheReconciliation();
+await testMetadataLimitsAndRoundTrip();
 await testDecryptedBlobAndProgress();
 await testOversizedSkipsPayloadRanges();
 await testAbortDuringRead();
 await testCorruptCiphertext();
-console.log("PASS memory preview download, byte progress, size gate, cancellation, age authentication, MIME detection, and settings migration");
+console.log("PASS metadata cache reconciliation, metadata limits and round trip, memory preview download, byte progress, size gate, cancellation, age authentication, MIME detection, and settings migration");
