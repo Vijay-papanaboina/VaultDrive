@@ -11,6 +11,7 @@ import { FileDeleteProvider } from "@/components/file-delete-provider";
 import { StorageSourceProvider } from "@/hooks/use-storage-source";
 import { auth } from "@/lib/auth";
 import { requireActiveSource } from "@/lib/storage/server/connections";
+import { getAzureSettings } from "@/lib/storage/server/azure-connections";
 import { getGcsSettings } from "@/lib/storage/server/gcs-connections";
 import { getS3Settings } from "@/lib/storage/server/s3-connections";
 
@@ -33,7 +34,8 @@ export default async function BrowseLayout({ children, params }: BrowseLayoutPro
   if (!source) redirect("/sources");
   const settings = source.provider === "s3"
     ? await getS3Settings(session.user.id, source.id)
-    : source.provider === "gcs" ? await getGcsSettings(session.user.id, source.id) : null;
+    : source.provider === "gcs" ? await getGcsSettings(session.user.id, source.id)
+      : source.provider === "azure" ? await getAzureSettings(session.user.id, source.id) : null;
 
   return (
     <StorageSourceProvider

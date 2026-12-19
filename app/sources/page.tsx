@@ -10,6 +10,7 @@ import { storageBrowsePath } from "@/lib/storage-paths";
 
 const notices: Record<string, string> = {
   "not-configured": "Google Drive connections are unavailable. Ask your VaultDrive administrator to check the Google OAuth settings and storage credential encryption key.",
+  "azure-not-configured": "Azure Blob Storage is unavailable. Ask your VaultDrive administrator to configure Vercel workload federation.",
   "gcs-not-configured": "Google Cloud Storage is unavailable. Ask your VaultDrive administrator to configure Vercel workload federation.",
   "s3-not-configured": "Amazon S3 connections are unavailable. Ask your VaultDrive administrator to configure the AWS workload role.",
   "invalid-request": "The connection attempt expired or no longer matches this session. Connect again to continue.",
@@ -29,6 +30,9 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
       <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
         <h1 className="text-2xl font-semibold tracking-tight">Sources</h1>
         <div className="flex flex-wrap items-center gap-2">
+          <form action="/api/sources/connect/azure" method="post">
+            <Button type="submit" variant="outline"><Plus className="size-4" />Connect Azure Blob Storage</Button>
+          </form>
           <form action="/api/sources/connect/gcs" method="post">
             <Button type="submit" variant="outline"><Plus className="size-4" />Connect Google Cloud Storage</Button>
           </form>
@@ -53,9 +57,10 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
       ) : (
         <ul className="grid gap-3 sm:grid-cols-2">
           {sources.map((source) => {
-            const objectStorage = source.provider === "s3" || source.provider === "gcs";
+            const objectStorage = source.provider === "s3" || source.provider === "gcs" || source.provider === "azure";
             const setupPath = `/sources/${source.id}/setup${objectStorage ? "/" + source.provider : ""}`;
-            const provider = source.provider === "gcs" ? "Google Cloud Storage" : "Amazon S3";
+            const provider = source.provider === "azure" ? "Azure Blob Storage"
+              : source.provider === "gcs" ? "Google Cloud Storage" : "Amazon S3";
             return (
               <li key={source.id} className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
                 <Link href={source.rootFolderId

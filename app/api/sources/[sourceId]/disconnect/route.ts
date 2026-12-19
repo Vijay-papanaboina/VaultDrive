@@ -16,6 +16,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
       } else if (source.provider === "gcs") {
         const { forgetGcsAccess } = await import("@/lib/storage/server/gcs-access");
         forgetGcsAccess(source.id);
+      } else if (source.provider === "azure") {
+        const { forgetAzureAccess } = await import("@/lib/storage/server/azure-access");
+        forgetAzureAccess(source.id);
       } else {
         forgetDriveToken(source.id);
       }

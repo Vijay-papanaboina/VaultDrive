@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Copy } from "lucide-react";
+import { SetupSnippet } from "@/components/storage-setup-snippet";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { gcsCorsRule, isGcsBucketName, isGcsProjectId } from "@/lib/storage/gcs-setup";
@@ -13,35 +13,6 @@ interface GcsSetupPanelProps {
   origin: string;
   settings: { projectId: string; bucket: string; prefix: string } | null;
   initialAllowUploads: boolean;
-}
-
-function Snippet({ title, value }: { title: string; value: string }) {
-  const [copied, setCopied] = useState("");
-  const [copyFailed, setCopyFailed] = useState(false);
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(value);
-      setCopyFailed(false);
-    } catch {
-      setCopied("");
-      setCopyFailed(true);
-    }
-  }
-
-  return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">{title}</h3>
-        <Button type="button" variant="outline" size="sm" onClick={copy} aria-label={`Copy ${title}`}>
-          <Copy className="size-3.5" /> {copied === value ? "Copied" : "Copy"}
-        </Button>
-      </div>
-      {copyFailed && <p role="status" className="text-xs text-muted-foreground">Clipboard unavailable. Select the text to copy it.</p>}
-      <pre className="overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs leading-relaxed"><code>{value}</code></pre>
-    </div>
-  );
 }
 
 export function GcsSetupPanel({ sourceId, account, brokerEmail, origin, settings, initialAllowUploads }: GcsSetupPanelProps) {
@@ -102,27 +73,27 @@ export function GcsSetupPanel({ sourceId, account, brokerEmail, origin, settings
                 <li>In the bucket&apos;s Permissions tab, grant the source service account <strong>Storage Object Viewer</strong>{allowUploads && <> and <strong>Storage Object User</strong></>}.</li>
                 <li>In the bucket&apos;s Configuration tab, open <strong>Edit CORS configuration</strong> and add the values shown below.</li>
               </ol>
-              <Snippet title="Source service account" value={email} />
-              <Snippet title="VaultDrive broker" value={brokerEmail} />
-              <Snippet title="Bucket CORS JSON" value={cors} />
+              <SetupSnippet title="Source service account" value={email} />
+              <SetupSnippet title="VaultDrive broker" value={brokerEmail} />
+              <SetupSnippet title="Bucket CORS JSON" value={cors} />
             </>
           ) : (
             <>
               <p className="text-sm text-muted-foreground">Run in Bash or Zsh using the bucket owner&apos;s Google Cloud configuration. Replace values in angle brackets.</p>
-              {!settings && <Snippet title="Create the source service account" value={`gcloud iam service-accounts create '${account}' --project='${projectId}'`} />}
-              <Snippet title="Grant the broker access to the source account" value={`gcloud iam service-accounts add-iam-policy-binding '${email}' \\
+              {!settings && <SetupSnippet title="Create the source service account" value={`gcloud iam service-accounts create '${account}' --project='${projectId}'`} />}
+              <SetupSnippet title="Grant the broker access to the source account" value={`gcloud iam service-accounts add-iam-policy-binding '${email}' \\
   --project='${projectId}' --member='serviceAccount:${brokerEmail}' \\
   --role='roles/iam.serviceAccountTokenCreator' --condition=None`} />
-              <Snippet title="Grant bucket read access" value={`gcloud storage buckets add-iam-policy-binding 'gs://${bucketName}' \\
+              <SetupSnippet title="Grant bucket read access" value={`gcloud storage buckets add-iam-policy-binding 'gs://${bucketName}' \\
   --member='serviceAccount:${email}' --role='roles/storage.objectViewer' --condition=None`} />
-              {allowUploads && <Snippet title="Grant bucket upload access" value={`gcloud storage buckets add-iam-policy-binding 'gs://${bucketName}' \\
+              {allowUploads && <SetupSnippet title="Grant bucket upload access" value={`gcloud storage buckets add-iam-policy-binding 'gs://${bucketName}' \\
   --member='serviceAccount:${email}' --role='roles/storage.objectUser' --condition=None`} />}
-              <Snippet title="View the existing CORS rules" value={`gcloud storage buckets describe 'gs://${bucketName}' --format='default(cors_config)'`} />
-              <Snippet title="Write the CORS JSON file" value={`cat > vaultdrive-gcs-cors.json <<'VAULTDRIVE_CORS'
+              <SetupSnippet title="View the existing CORS rules" value={`gcloud storage buckets describe 'gs://${bucketName}' --format='default(cors_config)'`} />
+              <SetupSnippet title="Write the CORS JSON file" value={`cat > vaultdrive-gcs-cors.json <<'VAULTDRIVE_CORS'
 ${cors}
 VAULTDRIVE_CORS`} />
               <p className="text-sm text-muted-foreground">The next command replaces bucket CORS. Merge any rules you want to keep into the JSON array first.</p>
-              <Snippet title="Apply the CORS file" value={`gcloud storage buckets update 'gs://${bucketName}' --cors-file=vaultdrive-gcs-cors.json`} />
+              <SetupSnippet title="Apply the CORS file" value={`gcloud storage buckets update 'gs://${bucketName}' --cors-file=vaultdrive-gcs-cors.json`} />
             </>
           )}
           <a href="https://docs.cloud.google.com/storage/docs/using-cors" target="_blank" rel="noreferrer" className="inline-block text-sm text-violet-300 hover:underline">Google Cloud CORS guide</a>

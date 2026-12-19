@@ -135,6 +135,28 @@ Apply `migrations/004_gcs_sources.sql` after the preceding migrations. This conn
 
 The connector browses the existing numeric payload and `.meta` pairs. Signed read URLs expire after three minutes and pin the object generation. Encrypted uploads resume while the unlocked browser session remains open. VaultDrive creates the payload before publishing metadata and uses generation preconditions to guard overwrites. Consider a bucket lifecycle rule for objects ending in `.vaultdrive-pending` after at least two days to clean up abandoned sidecars. If finalization is abandoned after the payload commits, check for an orphaned encrypted payload before removing it through Google Cloud. Disconnect stops new VaultDrive requests. Revoke the broker's access and manage any previously issued upload sessions in Google Cloud when removing a connection. [Resumable upload lifecycle](https://docs.cloud.google.com/storage/docs/resumable-uploads)
 
+## Azure Blob Storage
+
+Apply `migrations/005_azure_sources.sql` after the preceding storage migrations. Enable Vercel OIDC Federation with the **Team** issuer. Configure the exact Vercel team slug and production project name and redeploy.
+
+```dotenv
+VAULTDRIVE_AZURE_VERCEL_TEAM=<VERCEL_TEAM_SLUG>
+VAULTDRIVE_AZURE_VERCEL_PROJECT=<VERCEL_PROJECT_NAME>
+```
+
+These settings describe the workload identity. Azure trusts the exact issuer, production subject and audience shown for each connection. VaultDrive requests that connection's custom audience from Vercel, exchanges it for an Entra access token, and requests an Azure user delegation key. Tokens and delegation keys are temporary and held in server memory. The database stores resource identifiers and upload state. [Vercel Azure federation](https://vercel.com/docs/oidc/azure) · [Vercel custom audiences](https://vercel.com/changelog/custom-oidc-token-audiences)
+
+### Connect a container
+
+1. Select **Connect Azure Blob Storage**. Use the **Azure portal** or **Azure CLI** tab to provision the source's user-assigned managed identity and add its exact federated credential. Use the identity's **Client ID** and **Tenant ID** in VaultDrive. Use its **Principal ID** for role assignments. For a custom audience, use the Azure CLI command if the portal restricts its audience field.
+2. Assign **Storage Blob Delegator** at the storage account scope and **Storage Blob Data Reader** at the private container scope. For uploads also assign **Storage Blob Data Contributor** at the container scope. Role assignment propagation can take time. Prefer a dedicated container per vault. Azure grants cover the selected container, while VaultDrive restricts browsing and transfers to its configured prefix. [Azure Blob roles](https://learn.microsoft.com/en-us/azure/storage/blobs/authorize-access-azure-active-directory)
+3. Add the Blob service CORS rule from the setup page, using the exact deployment origin. Read mode requires GET with If-Match and Range. Upload mode also requires PUT with Content-Type. If the same origin already has a CORS rule, update it to include these settings. Use an Azure public-cloud endpoint reachable by both the browser and Vercel. [Azure Storage CORS](https://learn.microsoft.com/en-us/rest/api/storageservices/cross-origin-resource-sharing--cors--support-for-the-azure-storage-services)
+4. Select **Verify and connect**. Verification checks federation, listing, user delegation, and CORS. If uploads are enabled, it also creates and removes a zero-byte staging probe. Use **Upload settings** to manage upload opt-in later.
+
+Reads use three-minute per-blob user delegation SAS URLs and a pinned ETag. For writes, the browser stages encrypted blocks to temporary blobs and can resume from confirmed blocks within the current unlocked session. VaultDrive pins the staged metadata revision before publishing the payload and sidecar. The server authorizes copies through Entra and uses source revision and destination overwrite conditions. Staging cleanup starts after the completed upload is recorded. Uploads use up to 10,000 blocks of 8 MiB each. Metadata editing and Trash are unavailable for Azure sources. [User delegation SAS](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blob-user-delegation-sas-create-javascript) · [Azure Copy Blob](https://learn.microsoft.com/en-us/rest/api/storageservices/copy-blob)
+
+Consider a container lifecycle rule for committed blobs under the vault prefix's `.vaultdrive-azure-staging/` directory, with an age greater than VaultDrive's one-day upload reservation. Payload and metadata promotion are separate operations. Resume a failed finalization while the upload session is available. If the upload is abandoned after payload promotion, check for orphaned ciphertext in Azure. Disabling uploads stops new write URLs. Remove the Contributor grant in Azure to revoke cloud-side write access. Disconnect stops new VaultDrive requests. Previously issued SAS URLs can last until expiry. [Azure lifecycle management](https://learn.microsoft.com/en-us/azure/storage/blobs/lifecycle-management-overview)
+
 ## How users connect
 
 Expose a **Sources** dashboard outside the vault passphrase gate. Show a card for each connection with its label, provider, root, status, and last successful check. Start with **Add source → provider → vault location → grant access → verify → open**. Provider setup should be a focused wizard with a copyable configuration and an admin handoff link that carries setup instructions and no secrets. Offer reviewed Terraform or native deployment templates after the manual setup works. Keep the wizard pending when the storage administrator is a different person.

@@ -1,5 +1,7 @@
 "use client";
 
+import { azureBlobUrl } from "@/lib/direct-azure-upload";
+
 const READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
 const META_FILE_ID = /^[A-Za-z0-9_-]{1,1380}$/;
 const PAYLOAD_FILE_ID = /^[A-Za-z0-9_-]{1,256}$/;
@@ -41,7 +43,12 @@ export interface GcsPayloadSession extends PayloadSession {
   transport: "gcs";
 }
 
-export type DirectPayloadSession = DrivePayloadSession | S3PayloadSession | GcsPayloadSession;
+export interface AzurePayloadSession extends PayloadSession {
+  transport: "azure";
+  etag: string;
+}
+
+export type DirectPayloadSession = DrivePayloadSession | S3PayloadSession | GcsPayloadSession | AzurePayloadSession;
 
 export interface DirectPayloadSourceOptions {
   signal?: AbortSignal;
@@ -139,6 +146,7 @@ function parseSession(value: unknown): DirectPayloadSession {
   const session = value as Record<string, unknown>;
   if (session.transport === "s3") return parseS3Session(session);
   if (session.transport === "gcs") return parseGcsSession(session);
+  if (session.transport === "azure") return parseAzureSession(session);
   const allowedKeys = new Set([
     "downloadUri",
     "partialDownloadAllowed",
@@ -249,6 +257,22 @@ function parseGcsSession(session: Record<string, unknown>): GcsPayloadSession {
     throw new Error("The Cloud Storage download session is invalid.");
   }
   return { transport: "gcs", downloadUri: url.href, payloadFileId, encryptedSize, expiresAt, partialDownloadAllowed: true };
+}
+
+function parseAzureSession(session: Record<string, unknown>): AzurePayloadSession {
+  const { downloadUri, payloadFileId, encryptedSize, expiresAt, etag } = session;
+  if (typeof payloadFileId !== "string" || !PAYLOAD_FILE_ID.test(payloadFileId) ||
+      typeof encryptedSize !== "number" || !Number.isSafeInteger(encryptedSize) || encryptedSize <= 0 ||
+      typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
+      typeof etag !== "string" || !/^"[a-zA-Z0-9_-]{1,128}"$/.test(etag) ||
+      session.partialDownloadAllowed !== true) {
+    throw new Error("The Azure download session is invalid.");
+  }
+  const url = azureBlobUrl(downloadUri, "r");
+  if (!/\/\d{1,32}$/.test(url.pathname) || url.searchParams.has("comp")) {
+    throw new Error("The Azure download session is invalid.");
+  }
+  return { transport: "azure", downloadUri: url.href, payloadFileId, encryptedSize, expiresAt, etag, partialDownloadAllowed: true };
 }
 
 function validateRange(range: DirectPayloadRange | undefined): DirectPayloadRange | undefined {
@@ -486,6 +510,8 @@ export function createDirectPayloadSource(
     if (currentSession.transport === "s3") {
       headers.set("If-Match", currentSession.etag);
       headers.set("X-Amz-Expected-Bucket-Owner", currentSession.bucketOwner);
+    } else if (currentSession.transport === "azure") {
+      headers.set("If-Match", currentSession.etag);
     } else if (currentSession.transport === undefined) {
       headers.set("Authorization", `Bearer ${currentSession.accessToken}`);
       if (currentSession.resourceKey) {
@@ -553,7 +579,8 @@ export function createDirectPayloadSource(
       }
 
       const provider = currentSession.transport === "s3" ? "Amazon S3"
-        : currentSession.transport === "gcs" ? "Google Cloud Storage" : "Google Drive";
+        : currentSession.transport === "gcs" ? "Google Cloud Storage"
+          : currentSession.transport === "azure" ? "Azure Blob Storage" : "Google Drive";
       if (AUTH_RETRY_STATUSES.has(response.status)) {
         await discardBody(response);
         if (staleSession) throw payloadResponseError(response.status, provider);

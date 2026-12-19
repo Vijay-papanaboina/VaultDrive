@@ -59,7 +59,8 @@ export async function POST(request: Request, { params }: Context) {
     }
     if (action === "part" && connector.uploadPart) {
       return Response.json(await connector.uploadPart(
-        uploadId(data.metaFileId), uploadSize(data.partNumber, 10_000), uploadChecksum(data.checksum),
+        uploadId(data.metaFileId), uploadSize(data.partNumber, 10_000),
+        data.checksum === undefined ? undefined : uploadChecksum(data.checksum),
       ), { headers: NO_STORE });
     }
     if (action === "status" && connector.uploadStatus) {

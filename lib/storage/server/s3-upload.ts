@@ -281,6 +281,7 @@ export function s3UploadMethods(
     uploadPart(id, partNumber, checksum) {
       return operation((access) => withUpload(id, access, (upload) => {
         if (upload.completedAt) throw new StorageError("This upload is already complete.", 409);
+        if (!checksum) throw new StorageError("A checksum is required for S3 upload parts.", 400);
         return signPart(access, payload(upload), partNumber, checksum);
       }));
     },

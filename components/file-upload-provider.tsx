@@ -15,6 +15,7 @@ import {
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
 import { cancelGcsUpload, directGcsUpload, validateGcsUploadUrl } from "@/lib/direct-gcs-upload";
+import { directAzureBlockUpload } from "@/lib/direct-azure-upload";
 import { storageApiPath } from "@/lib/storage-paths";
 import {
   directResumableUpload,
@@ -68,14 +69,18 @@ interface ResumableUploadSession extends UploadSessionBase {
   finalizationRequired?: boolean;
 }
 
-interface S3UploadSession extends UploadSessionBase {
-  transport: "s3";
-  bucketOwner: string;
+interface BlockUploadSession extends UploadSessionBase {
+  transport: "s3" | "azure";
+  bucketOwner?: string;
   partSize: number;
   finalizationRequired: true;
 }
 
-type UploadSession = ResumableUploadSession | S3UploadSession;
+type UploadSession = ResumableUploadSession | BlockUploadSession;
+function isBlockUpload(state: UploadSession): state is BlockUploadSession {
+  return state.transport === "s3" || state.transport === "azure";
+}
+
 type RemoteUploadTarget = { sourceId: string; metaFileId: string; payloadFileId?: string; gcsSessionUrl?: string };
 
 interface NewUpload {
@@ -195,9 +200,9 @@ async function finalizeCloudPayload(
   if (!response.ok) throw new Error(await responseMessage(response));
 }
 
-class S3UploadHttpError extends Error {
-  constructor(readonly status: number) {
-    super(`Amazon S3 rejected the encrypted upload part (HTTP ${status}).`);
+class BlockUploadHttpError extends Error {
+  constructor(readonly status: number, provider = "Amazon S3") {
+    super(`${provider} rejected the encrypted upload part (HTTP ${status}).`);
   }
 
   get retryable(): boolean {
@@ -378,7 +383,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       const send = state.transport === "gcs" ? directGcsUpload : directResumableUpload;
       const resumableProvider = state.transport === "gcs" ? "Cloud Storage" : "Google Drive";
       const queryResumableStatus = async () => {
-        if (state.transport === "s3") throw new UploadProtocolError("Resumable upload state is invalid.");
+        if (isBlockUpload(state)) throw new UploadProtocolError("Resumable upload state is invalid.");
         const response = await send(
           state.sessionUrl,
           `bytes */${state.encryptedSize}`,
@@ -396,8 +401,9 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         return { complete: false, offset };
       };
 
-      const queryS3Status = async () => {
-        if (state.transport !== "s3") throw new UploadProtocolError("Amazon S3 upload state is invalid.");
+      const blockProvider = state.transport === "azure" ? "Azure Blob Storage" : "Amazon S3";
+      const queryBlockStatus = async () => {
+        if (!isBlockUpload(state)) throw new UploadProtocolError("Block upload state is invalid.");
         const response = await fetch(storageApiPath(state.sourceId, "upload/status"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -407,25 +413,25 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         if (!response.ok) throw new Error(await responseMessage(response));
         const result = await response.json() as { offset?: unknown };
         if (typeof result.offset !== "number" || !Number.isSafeInteger(result.offset) || result.offset < 0 || result.offset > state.encryptedSize) {
-          throw new UploadProtocolError("Amazon S3 returned an invalid upload offset.");
+          throw new UploadProtocolError(`${blockProvider} returned an invalid upload offset.`);
         }
         const offset = result.offset;
         if (offset !== state.encryptedSize && offset % state.partSize !== 0) {
-          throw new UploadProtocolError("Amazon S3 confirmed an unexpected multipart offset.");
+          throw new UploadProtocolError(`${blockProvider} confirmed an unexpected block offset.`);
         }
         return { complete: offset === state.encryptedSize, offset };
       };
 
-      const queryStatus = () => state.transport === "s3" ? queryS3Status() : queryResumableStatus();
+      const queryStatus = () => isBlockUpload(state) ? queryBlockStatus() : queryResumableStatus();
 
-      const uploadS3Part = async (chunk: Uint8Array, chunkStart: number): Promise<number> => {
-        if (state.transport !== "s3") throw new UploadProtocolError("Amazon S3 upload state is invalid.");
-        if (chunkStart % state.partSize !== 0) throw new UploadProtocolError("Amazon S3 resumed outside a multipart boundary.");
+      const uploadBlock = async (chunk: Uint8Array, chunkStart: number): Promise<number> => {
+        if (!isBlockUpload(state)) throw new UploadProtocolError("Block upload state is invalid.");
+        if (chunkStart % state.partSize !== 0) throw new UploadProtocolError(`${blockProvider} resumed outside a block boundary.`);
         const partNumber = chunkStart / state.partSize + 1;
         if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
-          throw new Error("This file requires too many Amazon S3 upload parts.");
+          throw new Error(`This file requires too many ${blockProvider} upload parts.`);
         }
-        const checksum = await sha256Base64(chunk);
+        const checksum = state.transport === "s3" ? await sha256Base64(chunk) : undefined;
         let attempts = 0;
         while (true) {
           ensureCurrent();
@@ -440,34 +446,33 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
             ensureCurrent();
             if (!signedResponse.ok) throw new Error(await responseMessage(signedResponse));
             const signed = await signedResponse.json() as { url?: unknown; bucketOwner?: unknown };
-            if (signed.bucketOwner !== state.bucketOwner) {
-              throw new UploadProtocolError("Amazon S3 returned an unexpected bucket owner.");
-            }
-            const response = await directS3Upload(
-              signed.url,
-              chunk,
-              checksum,
-              state.bucketOwner,
-              requestSignal,
-            );
-            ensureCurrent();
-            if (response.status !== 200) {
-              await response.body?.cancel().catch(() => undefined);
-              throw new S3UploadHttpError(response.status);
+            let response: Response;
+            if (state.transport === "azure") {
+              response = await directAzureBlockUpload(signed.url, chunk, requestSignal);
+            } else {
+              const { bucketOwner } = state;
+              if (!bucketOwner || signed.bucketOwner !== bucketOwner || !checksum) {
+                throw new UploadProtocolError("Amazon S3 returned an unexpected bucket owner.");
+              }
+              response = await directS3Upload(signed.url, chunk, checksum, bucketOwner, requestSignal);
             }
             await response.body?.cancel().catch(() => undefined);
+            ensureCurrent();
+            if (response.status !== (state.transport === "azure" ? 201 : 200)) {
+              throw new BlockUploadHttpError(response.status, blockProvider);
+            }
             return chunkStart + chunk.byteLength;
           } catch (error) {
             if (controller.signal.aborted || parentSignal?.aborted) throw error;
             if (error instanceof UploadProtocolError) throw error;
-            if (error instanceof S3UploadHttpError && !error.retryable) throw error;
-            if (!(error instanceof S3UploadHttpError) && !isNetworkFetchError(error)) throw error;
+            if (error instanceof BlockUploadHttpError && !error.retryable) throw error;
+            if (!(error instanceof BlockUploadHttpError) && !isNetworkFetchError(error)) throw error;
             if (attempts++ >= 3) throw error;
-            const remoteStatus = await queryS3Status();
+            const remoteStatus = await queryBlockStatus();
             ensureCurrent();
             if (remoteStatus.offset === chunkStart + chunk.byteLength) return remoteStatus.offset;
             if (remoteStatus.offset !== chunkStart) {
-              throw new UploadProtocolError("Amazon S3 resumed outside the current encrypted part.");
+              throw new UploadProtocolError(`${blockProvider} resumed outside the current encrypted part.`);
             }
             await new Promise((resolve) => setTimeout(resolve, 1000 * attempts));
           }
@@ -475,7 +480,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       };
 
       let offset = state.bytesUploaded;
-      if (state.transport === "s3" || offset < state.encryptedSize) {
+      if (isBlockUpload(state) || offset < state.encryptedSize) {
         if (offset > 0) updateItem(id, { stage: "retrying", error: undefined });
         const status = await queryStatus();
         ensureCurrent();
@@ -486,7 +491,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         updateItem(id, { stage: "encrypting", bytesUploaded: offset, error: undefined });
 
         if (!status.complete) {
-          const chunkSize = state.transport === "s3" ? state.partSize : DRIVE_UPLOAD_CHUNK_BYTES;
+          const chunkSize = isBlockUpload(state) ? state.partSize : DRIVE_UPLOAD_CHUNK_BYTES;
           const encrypted = createResumableEncryptedPayloadStream(file, payloadName, context, offset);
           const encryptedReader = encrypted.getReader();
           reader = encryptedReader;
@@ -523,8 +528,8 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
             ensureCurrent();
             if (!chunk) break;
             const chunkStart = offset;
-            if (state.transport === "s3") {
-              offset = await uploadS3Part(chunk, chunkStart);
+            if (isBlockUpload(state)) {
+              offset = await uploadBlock(chunk, chunkStart);
               ensureCurrent();
               state.bytesUploaded = offset;
               sessionsRef.current[id] = state;
@@ -590,15 +595,15 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         reader = undefined;
       }
       if (offset !== state.encryptedSize) {
-        throw new Error(state.transport === "s3"
-          ? "Encrypted stream ended before Amazon S3 received all bytes."
+        throw new Error(isBlockUpload(state)
+          ? `Encrypted stream ended before ${blockProvider} received all bytes.`
           : `Encrypted stream ended before ${resumableProvider} received all bytes.`);
       }
       if (state.transport === "gcs") {
         const target = remoteTargetsRef.current.get(id);
         if (target) delete target.gcsSessionUrl;
       }
-      if (state.transport === "s3" || state.transport === "gcs") {
+      if (isBlockUpload(state) || state.transport === "gcs") {
         updateItem(id, { stage: "finalizing", bytesUploaded: offset, error: undefined });
         await finalizeCloudPayload(state.sourceId, state.metaFileId, state.payloadFileId, requestSignal);
         ensureCurrent();
@@ -712,6 +717,10 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
           meta.bucketOwner,
           setupController.signal,
         );
+      } else if (provider === "azure") {
+        const response = await directAzureBlockUpload(meta.sessionUrl, encryptedMeta, setupController.signal);
+        await response.body?.cancel().catch(() => undefined);
+        if (response.status !== 201) throw new BlockUploadHttpError(response.status, "Azure Blob Storage");
       } else {
         const gcs = provider === "gcs";
         if (typeof meta.sessionUrl !== "string") throw new Error("Invalid metadata upload session.");
@@ -755,18 +764,18 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       updateItem(id, { metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
       const sealedContext = await sealUploadContext(identity, context);
       let state: UploadSession;
-      if (provider === "s3") {
+      if (provider === "s3" || provider === "azure") {
         if (
-          typeof meta.bucketOwner !== "string" || !/^\d{12}$/.test(meta.bucketOwner) ||
+          (provider === "s3" && (typeof meta.bucketOwner !== "string" || !/^\d{12}$/.test(meta.bucketOwner))) ||
           typeof session.partSize !== "number" || !Number.isSafeInteger(session.partSize) ||
           session.partSize < MIN_S3_PART_BYTES || session.partSize > MAX_S3_PART_BYTES ||
           Math.ceil(encryptedSize / session.partSize) > 10_000 || session.finalizationRequired !== true
         ) {
-          throw new Error("Amazon S3 returned an invalid multipart upload session.");
+          throw new Error("The storage provider returned an invalid block upload session.");
         }
         state = {
           id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor,
-          transport: "s3", bucketOwner: meta.bucketOwner, partSize: session.partSize,
+          transport: provider, bucketOwner: typeof meta.bucketOwner === "string" ? meta.bucketOwner : undefined, partSize: session.partSize,
           metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
           context: sealedContext, finalizationRequired: true,
         };

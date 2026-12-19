@@ -51,6 +51,15 @@ export async function storageConnector(request: Request, sourceId: string): Prom
       if (!settings) throw new StorageError("Storage source not found.", 404);
       return gcsConnector(source.id, source.label, settings);
     }
+    case "azure": {
+      const [{ getAzureSettings }, { azureConnector }] = await Promise.all([
+        import("./azure-connections"),
+        import("./azure-connector"),
+      ]);
+      const settings = await getAzureSettings(user.id, source.id);
+      if (!settings) throw new StorageError("Storage source not found.", 404);
+      return azureConnector(source.id, source.label, settings);
+    }
     default: throw new StorageError("Storage provider is unavailable.", 503);
   }
 }

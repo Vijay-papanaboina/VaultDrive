@@ -165,6 +165,278 @@ function request(location, actor, { method = "GET", body, contentType, origin: s
   return new Request(new URL(location, origin), { method, body, headers });
 }
 
+async function testAzure(owner, outsider) {
+  const { BlobClient, BlobServiceClient, BlockBlobClient, ContainerClient } = await import("@azure/storage-blob");
+  const { POST: startAzure } = await import("../app/api/sources/connect/azure/route.ts");
+  const { POST: activateAzure } = await import("../app/api/sources/[sourceId]/azure/route.ts");
+  const { directAzureBlockUpload } = await import("../lib/direct-azure-upload.ts");
+  const { createDirectPayloadSource } = await import("../lib/direct-payload-source.ts");
+  const { azureAudience } = await import("../lib/storage/azure-setup.ts");
+  const { Readable } = await import("node:stream");
+  const tenantId = randomUUID();
+  const clientId = randomUUID();
+  const storage = "https://vaultfixture.blob.core.windows.net";
+  const root = "vault/";
+  const blobs = new Map();
+  const blocks = new Map();
+  const uploads = [];
+  const methods = new Set(["GET"]);
+  const restores = [];
+  const fetchBefore = globalThis.fetch;
+  const env = {
+    VERCEL: "1", VERCEL_OIDC_TOKEN: "eyJhbGciOiJSUzI1NiJ9." +
+      Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 7200 })).toString("base64url") + ".fixture",
+    VAULTDRIVE_AZURE_VERCEL_TEAM: "fixture-team", VAULTDRIVE_AZURE_VERCEL_PROJECT: "fixture-project",
+  };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  let sourceId;
+  let exchanges = 0;
+  const forbidden = () => Object.assign(new Error("Forbidden"), { statusCode: 403 });
+  const missing = () => Object.assign(new Error("Not found"), { statusCode: 404 });
+  const collision = () => Object.assign(new Error("Precondition failed"), { statusCode: 412 });
+  let number = 0;
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  const save = (name, contentLength, metadata = {}, extras = {}) => {
+    const value = { contentLength, metadata, etag: `"0x${++number}"`, lastModified: new Date(), ...extras };
+    blobs.set(name, value);
+    return value;
+  };
+  save(root + "nested/100.meta", 4);
+  save(root + "nested/100", 4);
+  let writes = false;
+
+  function mock(klass, key, implementation) {
+    const prior = klass.prototype[key];
+    restores.push(() => { klass.prototype[key] = prior; });
+    klass.prototype[key] = implementation;
+  }
+
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    const headers = new Headers(init.headers);
+    if (url.href === "https://oidc.vercel.com/~token") {
+      const body = JSON.parse(init.body);
+      assert.equal(body.token, env.VERCEL_OIDC_TOKEN);
+      assert.equal(body.aud, azureAudience(sourceId));
+      exchanges++;
+      return Response.json({ token: "source-specific-azure-assertion", expiry: Math.floor(Date.now() / 1000) + 60 });
+    }
+    if (url.href === `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`) {
+      assert.equal(init.body.get("client_assertion"), "source-specific-azure-assertion");
+      assert.equal(init.body.get("client_id"), clientId);
+      assert.equal(init.body.get("scope"), "https://storage.azure.com/.default");
+      assert.equal(init.body.has("client_secret"), false);
+      return Response.json({ access_token: "azure-fixture-access", expires_in: 1200 });
+    }
+    assert.equal(url.origin, storage);
+    if (init.method === "OPTIONS") {
+      assert.equal(headers.get("origin"), origin);
+      const method = headers.get("access-control-request-method");
+      if (!methods.has(method)) return new Response(null, { status: 403 });
+      return new Response(null, { headers: {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": method,
+        "Access-Control-Allow-Headers": headers.get("access-control-request-headers"),
+      } });
+    }
+    assert.equal(headers.get("authorization"), null);
+    assert.equal(url.searchParams.get("sr"), "b");
+    assert.equal(url.searchParams.get("spr"), "https");
+    if (init.method === "PUT") {
+      assert.equal(url.searchParams.get("comp"), "block");
+      assert.equal(url.searchParams.get("sp"), "w");
+      const key = decodeURIComponent(url.pathname.slice("/private-vault/".length));
+      assert.match(key, /^vault\/\.vaultdrive-azure-staging\/[a-f0-9-]+\.(meta|payload)\.pending$/);
+      const list = blocks.get(key) ?? new Map();
+      list.set(url.searchParams.get("blockid"), init.body.byteLength);
+      blocks.set(key, list);
+      return new Response(null, { status: 201 });
+    }
+    assert.equal(url.pathname, "/private-vault/vault/nested/100");
+    assert.equal(url.searchParams.get("sp"), "r");
+    assert.equal(headers.get("if-match"), blobs.get(root + "nested/100").etag);
+    assert.equal(headers.get("range"), "bytes=1-2");
+    return new Response(bytes.slice(1, 3), { status: 206, headers: { "Content-Length": "2", "Content-Range": "bytes 1-2/4" } });
+  };
+
+  mock(BlobServiceClient, "getUserDelegationKey", async function (start, expires) {
+    assert.equal(this.url, storage + "/");
+    assert.equal((await this.credential.getToken()).token, "azure-fixture-access");
+    return {
+      signedObjectId: randomUUID(), signedTenantId: tenantId, signedStartsOn: start, signedExpiresOn: expires,
+      signedService: "b", signedVersion: "2023-11-03", value: Buffer.alloc(32, 9).toString("base64"),
+    };
+  });
+  mock(ContainerClient, "listBlobsByHierarchy", function (delimiter, options) {
+    assert.equal(this.containerName, "private-vault");
+    assert.equal(delimiter, "/");
+    assert.ok(options.prefix.startsWith(root));
+    return {
+      async *byPage() {
+        yield { segment: {
+          blobPrefixes: options.prefix === root ? [{ name: root + "nested/" }, { name: root + ".vaultdrive-azure-staging/" }] : [],
+          blobItems: [...blobs].filter(([name]) => name.startsWith(options.prefix) && !name.slice(options.prefix.length).includes("/"))
+            .map(([name, properties]) => ({ name, properties })),
+        } };
+      },
+    };
+  });
+  mock(BlobClient, "getProperties", async function () {
+    const blob = blobs.get(this.name);
+    if (!blob) throw missing();
+    return blob;
+  });
+  mock(BlobClient, "download", async function (offset, count, options) {
+    assert.equal(this.name, root + "nested/100.meta");
+    assert.equal(offset, 0);
+    assert.equal(count, 4);
+    assert.equal(options.conditions.ifMatch, blobs.get(this.name).etag);
+    return { readableStreamBody: Readable.from([bytes]) };
+  });
+  mock(BlockBlobClient, "upload", async function (_body, length, options) {
+    if (!writes) throw forbidden();
+    assert.equal(options.conditions.ifNoneMatch, "*");
+    assert.match(this.name, /^vault\/\.vaultdrive-azure-staging\//);
+    return save(this.name, length);
+  });
+  mock(BlockBlobClient, "getBlockList", async function () {
+    const staged = blocks.get(this.name);
+    if (!staged) throw missing();
+    return { uncommittedBlocks: [...staged].reverse().map(([name, size]) => ({ name, size })) };
+  });
+  mock(BlockBlobClient, "commitBlockList", async function (ids, options) {
+    assert.equal(options.conditions.ifNoneMatch, "*");
+    if (blobs.has(this.name)) throw collision();
+    const staged = blocks.get(this.name);
+    assert.deepEqual(ids, [...staged.keys()]);
+    blocks.delete(this.name);
+    return save(this.name, ids.reduce((size, id) => size + staged.get(id), 0), options.metadata);
+  });
+
+  const copy = (destination, value, options, asyncCopy) => {
+    const source = new URL(value);
+    assert.equal(source.search, "", "copy source URLs must contain no signed capability");
+    assert.equal(options.sourceAuthorization?.value, asyncCopy ? undefined : "azure-fixture-access");
+    const staged = blobs.get(decodeURIComponent(source.pathname.slice("/private-vault/".length)));
+    assert.equal(options.sourceConditions.ifMatch, staged.etag);
+    assert.equal(options.conditions.ifNoneMatch, "*");
+    if (blobs.has(destination)) throw collision();
+    uploads.push(destination);
+    return save(destination, staged.contentLength, options.metadata, asyncCopy ? { copyStatus: "success" } : {});
+  };
+  mock(BlobClient, "beginCopyFromURL", async function (source, options) {
+    copy(this.name, source, options, true);
+  });
+  mock(BlockBlobClient, "syncUploadFromURL", async function (source, options) {
+    return copy(this.name, source, options, false);
+  });
+  mock(BlobClient, "delete", async function (options) {
+    const blob = blobs.get(this.name);
+    assert.equal(options.conditions.ifMatch, blob.etag);
+    blobs.delete(this.name);
+  });
+  mock(BlobClient, "deleteIfExists", async function () {
+    blobs.delete(this.name);
+    blocks.delete(this.name);
+  });
+
+  try {
+    const started = await startAzure(request("/api/sources/connect/azure", owner, { method: "POST" }));
+    assert.equal(started.status, 303);
+    sourceId = new URL(started.headers.get("location")).pathname.split("/")[2];
+    const scoped = "/api/sources/" + sourceId;
+    const args = { params: Promise.resolve({ sourceId }) };
+    const setup = (user, enable = false) => activateAzure(request(scoped + "/azure", user, {
+      method: "POST", contentType: "application/x-www-form-urlencoded",
+      body: new URLSearchParams({ tenantId, clientId, account: "vaultfixture", container: "private-vault", prefix: "vault",
+        ...(enable ? { allowUploads: "on" } : {}) }).toString(),
+    }), args);
+    assert.equal((await setup(outsider)).status, 404);
+    assert.equal(exchanges, 0);
+    assert.match((await setup(owner)).headers.get("location"), /\/browse\/root$/);
+    assert.equal(exchanges, 1);
+    assert.equal((await getOwnedSource(owner.user.id, sourceId)).credential, null);
+    assert.equal((await folders(request(scoped + "/folders", outsider), args)).status, 404);
+    const folderId = "az_" + Buffer.from("nested").toString("base64url");
+    assert.deepEqual((await (await folders(request(scoped + "/folders", owner), args)).json()).folders, [{ id: folderId, name: "nested" }]);
+    assert.equal((await folders(request(scoped + "/folders?parentId=az_" + Buffer.from("../outside").toString("base64url"), owner), args)).status, 400);
+    const metaFileId = "az_" + Buffer.from("nested/100.meta").toString("base64url");
+    const meta = await metadata(request(scoped + "/meta/" + metaFileId, owner), { params: Promise.resolve({ sourceId, fileId: metaFileId }) });
+    assert.deepEqual(new Uint8Array(await meta.arrayBuffer()), bytes);
+    const openRead = () => payload(request(scoped + "/payload/" + metaFileId, owner, { method: "POST" }),
+      { params: Promise.resolve({ sourceId, metaFileId }) });
+    const transport = createDirectPayloadSource(metaFileId, {
+      sessionUrl: scoped + "/payload/" + metaFileId,
+      fetchImpl: (input, init) => input === scoped + "/payload/" + metaFileId ? openRead() : fetch(input, init),
+    });
+    assert.deepEqual(new Uint8Array(await (await transport.fetch({ start: 1, end: 2 })).arrayBuffer()), bytes.slice(1, 3));
+    transport.close();
+
+    const control = (action, body, method = "POST") => (method === "DELETE" ? cleanup : upload)(
+      request(scoped + "/upload/" + action, owner, { method, contentType: "application/json", body: JSON.stringify(body) }),
+      { params: Promise.resolve({ sourceId, action }) },
+    );
+    const input = { folderId, encryptedMetaSize: 4, opaqueId: "200" };
+    assert.equal((await control("meta", input)).status, 405);
+    assert.match((await setup(owner, true)).headers.get("location"), /notice=cors&uploads=1$/);
+    methods.add("PUT");
+    assert.match((await setup(owner, true)).headers.get("location"), /notice=access-denied&uploads=1$/);
+    writes = true;
+    assert.equal(new URL((await setup(owner, true)).headers.get("location")).pathname, "/sources");
+    const pending = await control("meta", input);
+    assert.equal(pending.status, 200, await pending.clone().text());
+    const { metaFile: { id }, sessionUrl, transport: type } = await pending.json();
+    assert.equal(type, "azure");
+    const signal = AbortSignal.timeout(20_000);
+    assert.equal((await directAzureBlockUpload(sessionUrl, bytes, signal)).status, 201);
+    assert.equal((await control("meta-complete", { metaFileId: id })).status, 200);
+    assert.equal(blobs.has(root + "nested/200.meta"), false);
+    const session = await control("session", { metaFileId: id, encryptedSize: 8 * 1024 * 1024 + 4 });
+    assert.equal(session.status, 200, await session.clone().text());
+    const { partSize } = await session.json();
+    const first = await (await control("part", { metaFileId: id, partNumber: 1 })).json();
+    assert.equal((await directAzureBlockUpload(first.url, new Uint8Array(partSize), signal)).status, 201);
+    assert.equal((await (await control("status", { metaFileId: id })).json()).offset, partSize);
+    assert.equal((await control("complete", { metaFileId: id, payloadFileId: id })).status, 409);
+    const second = await (await control("part", { metaFileId: id, partNumber: 2 })).json();
+    assert.equal((await directAzureBlockUpload(second.url, bytes, signal)).status, 201);
+    const finalize = await control("complete", { metaFileId: id, payloadFileId: id });
+    assert.equal(finalize.status, 200, await finalize.clone().text());
+    assert.equal((await control("complete", { metaFileId: id, payloadFileId: id })).status, 200);
+    assert.deepEqual(uploads, [root + "nested/200", root + "nested/200.meta"]);
+    assert.equal([...blobs.keys()].some((key) => key.includes(".vaultdrive-azure-staging/")), false);
+
+    const cancelled = await (await control("meta", { ...input, opaqueId: "201" })).json();
+    assert.equal((await directAzureBlockUpload(cancelled.sessionUrl, bytes, signal)).status, 201);
+    assert.equal((await control("cleanup", { metaFileId: cancelled.metaFile.id }, "DELETE")).status, 204);
+    assert.equal(blocks.size, 0);
+    const tampered = await (await control("meta", { ...input, opaqueId: "202" })).json();
+    assert.equal((await directAzureBlockUpload(tampered.sessionUrl, bytes, signal)).status, 201);
+    assert.equal((await control("meta-complete", { metaFileId: tampered.metaFile.id })).status, 200);
+    const stagedMeta = decodeURIComponent(new URL(tampered.sessionUrl).pathname.slice("/private-vault/".length));
+    save(stagedMeta, 4, blobs.get(stagedMeta).metadata);
+    assert.equal((await control("session", { metaFileId: tampered.metaFile.id, encryptedSize: 4 })).status, 200);
+    const stagedPart = await (await control("part", { metaFileId: tampered.metaFile.id, partNumber: 1 })).json();
+    assert.equal((await directAzureBlockUpload(stagedPart.url, bytes, signal)).status, 201);
+    assert.equal((await control("complete", { metaFileId: tampered.metaFile.id, payloadFileId: tampered.metaFile.id })).status, 409);
+    assert.equal(blobs.has(root + "nested/202"), false, "a changed sidecar must block payload publication");
+    assert.equal((await control("cleanup", { metaFileId: tampered.metaFile.id }, "DELETE")).status, 204);
+    assert.equal((await setup(owner)).status, 303);
+    assert.equal((await control("meta", { ...input, opaqueId: "201" })).status, 405);
+    assert.equal((await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), args)).status, 303);
+    assert.equal((await openRead()).status, 404);
+    console.log("PASS Azure source-specific workload federation, CORS and IAM gates, signed ranges, block resume, conditional promotion, and cleanup");
+  } finally {
+    globalThis.fetch = fetchBefore;
+    for (const restore of restores.reverse()) restore();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 async function testGcs(owner, outsider) {
   const { POST: startGcs } = await import("../app/api/sources/connect/gcs/route.ts");
   const { POST: activateGcs } = await import("../app/api/sources/[sourceId]/gcs/route.ts");
@@ -1090,6 +1362,7 @@ try {
 
   await testS3Pilot(owner, outsider);
   await testGcs(owner, outsider);
+  await testAzure(owner, outsider);
 } finally {
   globalThis.fetch = originalFetch;
   for (const id of users) await (await auth.$context).internalAdapter.deleteUser(id);

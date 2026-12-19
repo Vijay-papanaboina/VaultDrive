@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { createDirectPayloadSource } from "../lib/direct-payload-source.ts";
+import { registerHooks } from "node:module";
+
+const root = new URL("../", import.meta.url);
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@/")) return { url: new URL(specifier.slice(2) + ".ts", root).href, shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
+});
+
+const { createDirectPayloadSource } = await import("../lib/direct-payload-source.ts");
 
 const sessionPath = "/api/sources/s3-source/payload/preview-meta";
 const range = { start: 2, end: 5 };
