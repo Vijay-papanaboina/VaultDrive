@@ -165,6 +165,282 @@ function request(location, actor, { method = "GET", body, contentType, origin: s
   return new Request(new URL(location, origin), { method, body, headers });
 }
 
+async function testGcs(owner, outsider) {
+  const { POST: startGcs } = await import("../app/api/sources/connect/gcs/route.ts");
+  const { POST: activateGcs } = await import("../app/api/sources/[sourceId]/gcs/route.ts");
+  const { directGcsUpload, cancelGcsUpload } = await import("../lib/direct-gcs-upload.ts");
+  const { createDirectPayloadSource } = await import("../lib/direct-payload-source.ts");
+  const { gcsAccountName } = await import("../lib/storage/server/gcs-connections.ts");
+  const broker = "vaultdrive-broker@broker-project.iam.gserviceaccount.com";
+  const audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/vaultdrive/providers/vercel";
+  const env = {
+    VAULTDRIVE_GCS_BROKER_EMAIL: broker, VAULTDRIVE_GCS_WIF_AUDIENCE: audience,
+    VERCEL: "1", VERCEL_OIDC_TOKEN: "fixture-gcs-vercel-token",
+  };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  const fetchBefore = globalThis.fetch;
+  const objectPath = "/storage/v1/b/vault-fixture/o";
+  const uploadPath = "/upload" + objectPath;
+  const objects = new Map();
+  const sessions = new Map();
+  let sequence = 0;
+  let sourceId;
+  let exchanges = 0;
+  const corsMethods = new Set();
+  const preflights = [];
+  const account = () => gcsAccountName(sourceId) + "@customer-project.iam.gserviceaccount.com";
+  const save = (name, size, metadata = {}) => {
+    const object = { name, size: String(size), generation: String(++sequence), updated: new Date().toISOString(), metadata };
+    objects.set(name, object);
+    return object;
+  };
+  const listPath = (key) => encodeURIComponent(key);
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  save("vault/nested/100.meta", bytes.length);
+  save("vault/nested/100", bytes.length);
+  save("outside/100.meta", bytes.length);
+
+  Object.assign(process.env, env);
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    const headers = new Headers(init.headers);
+    const bearer = headers.get("authorization");
+    const method = init.method ?? "GET";
+    if (url.href === "https://sts.googleapis.com/v1/token") {
+      assert.equal(bearer, null);
+      assert.equal(init.body.get("audience"), audience);
+      assert.equal(init.body.get("subject_token"), env.VERCEL_OIDC_TOKEN);
+      exchanges++;
+      return Response.json({ access_token: "federated" });
+    }
+    if (url.origin === "https://iamcredentials.googleapis.com") {
+      const target = decodeURIComponent(url.pathname.split("/").at(-1));
+      const body = JSON.parse(init.body);
+      if (target === broker + ":generateAccessToken") {
+        assert.equal(bearer, "Bearer federated");
+        return Response.json({ accessToken: "broker", expireTime: new Date(Date.now() + 900_000).toISOString() });
+      }
+      assert.equal(bearer, "Bearer broker");
+      if (target === account() + ":signBlob") {
+        const toSign = Buffer.from(body.payload, "base64").toString().split("\n");
+        assert.equal(toSign[0], "GOOG4-RSA-SHA256");
+        assert.match(toSign[3], /^[a-f0-9]{64}$/);
+        return Response.json({ signedBlob: Buffer.alloc(256, 10).toString("base64") });
+      }
+      assert.equal(target, account() + ":generateAccessToken");
+      assert.match(body.scope[0], /devstorage\.read_(only|write)$/);
+      assert.equal(body.lifetime, "900s");
+      return Response.json({
+        accessToken: body.scope[0].endsWith("read_write") ? "write" : "read",
+        expireTime: new Date(Date.now() + 900_000).toISOString(),
+      });
+    }
+    assert.equal(url.origin, "https://storage.googleapis.com");
+    if (method === "OPTIONS") {
+      assert.equal(bearer, null);
+      assert.equal(url.pathname, "/vault-fixture/vault/0");
+      assert.equal(headers.get("origin"), origin);
+      const method = headers.get("access-control-request-method");
+      preflights.push(method);
+      if (method === "PUT") assert.equal(headers.get("access-control-request-headers"), "content-range, content-type, range");
+      if (!corsMethods.has(method)) return new Response(null);
+      return new Response(null, { headers: {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": Array.from(corsMethods).join(", "),
+        "Access-Control-Allow-Headers": "Content-Range, Content-Type, Range",
+      } });
+    }
+    if (url.searchParams.has("X-Goog-Signature")) {
+      assert.equal(bearer, null);
+      assert.equal(url.pathname, "/vault-fixture/vault/nested/100");
+      assert.equal(url.searchParams.get("generation"), objects.get("vault/nested/100").generation);
+      assert.equal(headers.get("Range"), "bytes=1-2");
+      return new Response(bytes.slice(1, 3), {
+        status: 206, headers: { "Content-Length": "2", "Content-Range": "bytes 1-2/4" },
+      });
+    }
+
+    if (url.pathname.startsWith("/vault-fixture/") && url.searchParams.has("upload_id")) {
+      assert.equal(bearer, null);
+      const id = url.searchParams.get("upload_id");
+      const session = sessions.get(id);
+      if (!session) return new Response(null, { status: 404 });
+      assert.equal(decodeURIComponent(url.pathname.slice("/vault-fixture/".length)), session.key);
+      if (method === "DELETE") {
+        sessions.delete(id);
+        return new Response(null, { status: 499 });
+      }
+      assert.equal(method, "PUT");
+      const range = headers.get("Content-Range");
+      if (range.startsWith("bytes */")) {
+        return new Response(null, { status: 308, headers: session.received ? { Range: "bytes=0-" + (session.received - 1) } : {} });
+      }
+      const [, start, end, total] = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range);
+      assert.equal(Number(start), session.received);
+      session.total ??= Number(total);
+      assert.equal(Number(total), session.total);
+      assert.equal(init.body.byteLength, Number(end) + 1 - Number(start));
+      session.received = Number(end) + 1;
+      if (session.received < session.total) {
+        return new Response(null, { status: 308, headers: { Range: "bytes=0-" + end } });
+      }
+      if (objects.has(session.key)) return new Response(null, { status: 412 });
+      return Response.json(save(session.key, session.total, session.metadata));
+    }
+    assert.match(bearer, /^Bearer (read|write)$/);
+    if (url.pathname.startsWith("/vault-fixture/")) {
+      assert.equal(method, "POST");
+      assert.equal(bearer, "Bearer write");
+      assert.equal(headers.get("origin"), origin);
+      assert.equal(headers.get("X-Goog-Resumable"), "start");
+      assert.equal(headers.get("X-Goog-If-Generation-Match"), "0");
+      const key = decodeURIComponent(url.pathname.slice("/vault-fixture/".length));
+      assert.match(key, /^vault\//);
+      const uploadId = randomUUID();
+      sessions.set(uploadId, { key, metadata: { "vaultdrive-upload": headers.get("X-Goog-Meta-vaultdrive-upload") }, received: 0 });
+      url.searchParams.set("upload_id", uploadId);
+      return new Response(null, { status: 201, headers: { Location: url.href } });
+    }
+    if (url.pathname === uploadPath) {
+      assert.equal(bearer, "Bearer write");
+      assert.equal(method, "POST");
+      assert.equal(headers.get("origin"), origin);
+      assert.equal(url.searchParams.get("ifGenerationMatch"), "0");
+      const key = url.searchParams.get("name");
+      assert.match(key, /^vault\//);
+      assert.equal(url.searchParams.get("uploadType"), "media");
+      return Response.json(save(key, 0));
+    }
+    if (url.pathname === objectPath) {
+      const prefix = url.searchParams.get("prefix");
+      assert.ok(prefix.startsWith("vault/"));
+      assert.equal(url.searchParams.get("delimiter"), "/");
+      return Response.json(prefix === "vault/" ? { prefixes: ["vault/nested/"] } : {
+        items: [...objects.values()].filter(({ name }) => name.startsWith(prefix)),
+      });
+    }
+    if (url.pathname.startsWith("/download" + objectPath + "/")) {
+      assert.equal(bearer, "Bearer read");
+      assert.equal(url.pathname, "/download" + objectPath + "/" + listPath("vault/nested/100.meta"));
+      assert.equal(url.searchParams.get("alt"), "media");
+      assert.equal(url.searchParams.get("generation"), objects.get("vault/nested/100.meta").generation);
+      return new Response(bytes);
+    }
+    assert.ok(url.pathname.startsWith(objectPath + "/"));
+    const [encodedKey, rewriteTarget] = url.pathname.slice(objectPath.length + 1).split("/rewriteTo/b/vault-fixture/o/");
+    const key = decodeURIComponent(encodedKey);
+    assert.match(key, /^vault\//);
+    const obj = objects.get(key);
+    if (rewriteTarget) {
+      assert.equal(method, "POST");
+      assert.equal(bearer, "Bearer write");
+      assert.equal(url.searchParams.get("ifGenerationMatch"), "0");
+      assert.equal(url.searchParams.get("ifSourceGenerationMatch"), obj.generation);
+      const dest = decodeURIComponent(rewriteTarget);
+      if (objects.has(dest)) return new Response(null, { status: 412 });
+      assert.ok(objects.has(dest.slice(0, -5)), "payload is published first");
+      return Response.json({ done: true, resource: save(dest, obj.size, obj.metadata) });
+    }
+    if (!obj) return new Response(null, { status: 404 });
+    if (method === "DELETE") {
+      assert.equal(bearer, "Bearer write");
+      assert.equal(url.searchParams.get("ifGenerationMatch"), obj.generation);
+      objects.delete(key);
+      return new Response(null, { status: 204 });
+    }
+    return Response.json(obj);
+  };
+
+  try {
+    const connect = await startGcs(request("/api/sources/connect/gcs", owner, { method: "POST" }));
+    assert.equal(connect.status, 303);
+    sourceId = new URL(connect.headers.get("location")).pathname.split("/")[2];
+    const scoped = "/api/sources/" + sourceId;
+    const context = { params: Promise.resolve({ sourceId }) };
+    const setup = (user, enable = false) => activateGcs(request(scoped + "/gcs", user, {
+      method: "POST", contentType: "application/x-www-form-urlencoded",
+      body: "projectId=customer-project&bucket=vault-fixture&prefix=vault" + (enable ? "&allowUploads=on" : ""),
+    }), context);
+    assert.equal((await setup(outsider)).status, 404);
+    assert.equal(exchanges, 0);
+    assert.match((await setup(owner)).headers.get("location"), /notice=cors$/);
+    corsMethods.add("GET");
+    assert.match((await setup(owner)).headers.get("location"), /\/browse\/root$/);
+    assert.deepEqual(preflights, ["GET", "GET"]);
+    assert.equal(exchanges, 1);
+    const record = await getOwnedSource(owner.user.id, sourceId);
+    assert.equal(record.credential, null);
+    assert.equal(record.googleSubject, null);
+    assert.equal((await folders(request(scoped + "/folders", outsider), context)).status, 404);
+    const folderList = await (await folders(request(scoped + "/folders", owner), context)).json();
+    const folderId = "gcs_" + Buffer.from("nested").toString("base64url");
+    assert.deepEqual(folderList.folders, [{ id: folderId, name: "nested" }]);
+    assert.equal((await folders(request(scoped + "/folders?parentId=gcs_" + Buffer.from("../outside").toString("base64url"), owner), context)).status, 400);
+    const listing = await (await metadataList(request(scoped + "/meta?folderId=" + folderId, owner), context)).json();
+    const metaId = "gcs_" + Buffer.from("nested/100.meta").toString("base64url");
+    assert.equal(listing.files[0].id, metaId);
+    const meta = await metadata(request(scoped + "/meta/" + metaId, owner), { params: Promise.resolve({ sourceId, fileId: metaId }) });
+    assert.deepEqual(new Uint8Array(await meta.arrayBuffer()), bytes);
+
+    const openRead = () => payload(request(scoped + "/payload/" + metaId, owner, { method: "POST" }),
+      { params: Promise.resolve({ sourceId, metaFileId: metaId }) });
+    const transport = createDirectPayloadSource(metaId, {
+      sessionUrl: scoped + "/payload/" + metaId,
+      fetchImpl: (input, init) => input === scoped + "/payload/" + metaId ? openRead() : fetch(input, init),
+    });
+    assert.deepEqual(new Uint8Array(await (await transport.fetch({ start: 1, end: 2 })).arrayBuffer()), bytes.slice(1, 3));
+    transport.close();
+
+    const control = (action, body, method = "POST") => (method === "DELETE" ? cleanup : upload)(
+      request(scoped + "/upload/" + action, owner, { method, contentType: "application/json", body: JSON.stringify(body) }),
+      { params: Promise.resolve({ sourceId, action }) },
+    );
+    const metadataInput = { folderId, encryptedMetaSize: 4, opaqueId: "200" };
+    assert.equal((await control("meta", metadataInput)).status, 405);
+    assert.match((await setup(owner, true)).headers.get("location"), /notice=cors&uploads=1$/);
+    assert.equal((await listStorageSources(owner.user.id)).find(({ id }) => id === sourceId).allowUploads, false);
+    corsMethods.add("PUT");
+    corsMethods.add("DELETE");
+    assert.equal(new URL((await setup(owner, true)).headers.get("location")).pathname, "/sources");
+    assert.equal((await listStorageSources(owner.user.id)).find(({ id }) => id === sourceId).allowUploads, true);
+    const start = await control("meta", metadataInput);
+    assert.equal(start.status, 200, await start.clone().text());
+    const { metaFile: { id }, sessionUrl, transport: type } = await start.json();
+    assert.equal(type, "gcs");
+    const signal = AbortSignal.timeout(15_000);
+    assert.equal((await directGcsUpload(sessionUrl, "bytes 0-3/4", bytes.buffer, signal)).status, 200);
+    assert.equal(objects.has("vault/nested/200.meta"), false);
+    assert.equal((await control("meta-complete", { metaFileId: id })).status, 200);
+    const beginPayload = await control("session", { metaFileId: id, encryptedSize: 8 });
+    assert.equal(beginPayload.status, 200, await beginPayload.clone().text());
+    const { sessionUrl: payloadUrl } = await beginPayload.json();
+    assert.equal((await directGcsUpload(payloadUrl, "bytes 0-3/8", bytes.buffer, signal)).status, 308);
+    const status = await directGcsUpload(payloadUrl, "bytes */8", undefined, signal);
+    assert.equal(status.headers.get("Range"), "bytes=0-3");
+    assert.equal((await control("complete", { metaFileId: id, payloadFileId: id })).status, 409);
+    assert.equal((await directGcsUpload(payloadUrl, "bytes 4-7/8", bytes.buffer, signal)).status, 200);
+    assert.equal((await control("complete", { metaFileId: id, payloadFileId: id })).status, 200);
+    assert.equal((await control("complete", { metaFileId: id, payloadFileId: id })).status, 200);
+    assert.ok(objects.has("vault/nested/200.meta"));
+    assert.equal([...objects.keys()].some((key) => key.endsWith(".vaultdrive-pending")), false);
+    assert.equal((await control("meta", metadataInput)).status, 409);
+    const cancel = await (await control("meta", { ...metadataInput, opaqueId: "201" })).json();
+    await cancelGcsUpload(cancel.sessionUrl, signal);
+    assert.equal((await control("cleanup", { metaFileId: cancel.metaFile.id }, "DELETE")).status, 204);
+    assert.equal((await setup(owner)).status, 303);
+    assert.equal((await control("meta", { ...metadataInput, opaqueId: "201" })).status, 405);
+    assert.equal((await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), context)).status, 303);
+    assert.equal((await openRead()).status, 404);
+    console.log("PASS GCS workload federation, source isolation, generation-bound ranges, resumable upload, finalization and cancellation");
+  } finally {
+    globalThis.fetch = fetchBefore;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 async function testS3Pilot(owner, outsider) {
   const originalStsSend = Object.getOwnPropertyDescriptor(STSClient.prototype, "send");
   const originalS3Send = Object.getOwnPropertyDescriptor(S3Client.prototype, "send");
@@ -813,6 +1089,7 @@ try {
   console.log("PASS identity-only login, manual Drive OAuth, state ownership/replay, encrypted grants, source isolation, direct upload setup and cleanup, scoped download authorization, reconnect, and disconnect");
 
   await testS3Pilot(owner, outsider);
+  await testGcs(owner, outsider);
 } finally {
   globalThis.fetch = originalFetch;
   for (const id of users) await (await auth.$context).internalAdapter.deleteUser(id);

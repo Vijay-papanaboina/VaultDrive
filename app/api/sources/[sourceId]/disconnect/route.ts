@@ -13,6 +13,9 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
       if (source.provider === "s3") {
         const { forgetS3Access } = await import("@/lib/storage/server/s3-access");
         forgetS3Access(source.id);
+      } else if (source.provider === "gcs") {
+        const { forgetGcsAccess } = await import("@/lib/storage/server/gcs-access");
+        forgetGcsAccess(source.id);
       } else {
         forgetDriveToken(source.id);
       }

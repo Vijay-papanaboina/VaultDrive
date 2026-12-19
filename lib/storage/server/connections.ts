@@ -31,6 +31,14 @@ export async function listStorageSources(ownerId: string) {
     );
     for (const { id } of rows) enabled.add(id);
   }
+  const gcsIds = result.rows.filter((source) => source.provider === "gcs" && source.rootFolderId).map(({ id }) => id);
+  if (gcsIds.length) {
+    const { rows } = await database.query<{ id: string }>(
+      "SELECT source_id AS id FROM storage_gcs_connections WHERE source_id = ANY($1::uuid[]) AND allow_uploads",
+      [gcsIds],
+    );
+    for (const { id } of rows) enabled.add(id);
+  }
   return result.rows.map((source) => ({ ...source, allowUploads: source.provider === "google-drive" || enabled.has(source.id) }));
 }
 

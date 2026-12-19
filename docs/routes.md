@@ -6,8 +6,9 @@ VaultDrive uses the Next.js App Router. Authenticated routes handle folder and m
 
 - `/app/layout.tsx`: Root layout that mounts CryptoProvider for the in-memory vault key.
 - `/`: Validates the session against PostgreSQL before redirecting to `/sources`. The sign-in page stays visible for expired or revoked sessions. Google sign-in requests only identity scopes.
-- `/sources`: Lists storage connections and starts Google Drive authorization or Amazon S3 setup.
+- `/sources`: Lists storage connections and starts Google Drive authorization or bucket setup.
 - `/sources/[sourceId]/setup`: Lets a signed-in user choose a My Drive folder for a new source.
+- `/sources/[sourceId]/setup/gcs`: Shows the broker and per-source service account setup, CORS, and upload settings.
 - `/sources/[sourceId]/setup/s3`: Shows the External ID and configures the bucket, region, prefix, and IAM role. After connecting, use this page to enable or disable uploads.
 - `/drive`: Redirects to Sources. Old folder and search URLs redirect into the sole active Drive source when one exists.
 - `/sources/[sourceId]/browse/[folderId]`: The folder browser page that mounts `FolderView` to fetch, decrypt, and display `.meta` items in a specific directory.
@@ -19,12 +20,13 @@ Better Auth stores application sessions and identity accounts in PostgreSQL thro
 
 - `/api/auth/[...all]/route.ts`: Better Auth endpoints managing Google OAuth, session cookies, and PostgreSQL connections. HTTP access-token and refresh-token paths are disabled.
 - `POST /api/sources/connect/google` begins manual PKCE authorization, and `GET /api/sources/connect/google/callback` consumes the one-time state for the same session.
+- `POST /api/sources/connect/gcs` starts Cloud Storage setup. `POST /api/sources/{sourceId}/gcs` verifies the bucket and saves the connection or upload settings.
 - `POST /api/sources/connect/s3` creates a pending connection, and `POST /api/sources/{sourceId}/s3` verifies its IAM trust and access before activation or before enabling uploads on an existing source.
 - `POST /api/sources/{sourceId}/root` activates the source, and `POST /api/sources/{sourceId}/disconnect` removes it from VaultDrive.
 - `/api/sources/{sourceId}/folders/route.ts`: Lists child Drive folders or S3 prefixes through the active connector.
 - `/api/sources/{sourceId}/meta/route.ts`: Queries the list of `.meta` files inside a given parent folder and hides incomplete metadata uploads.
 - `/api/sources/{sourceId}/meta/[fileId]/route.ts`: `GET` fetches bounded encrypted `.meta` bytes. `PUT` remains a separate bounded proxy operation that accepts an already encrypted `application/octet-stream` body and replaces only that Drive file's content after checking the optional `If-Unmodified-Since` value. `DELETE` moves the verified `.meta` and original pair to recoverable Google Drive Trash after explicit confirmation; clearing transfer history does not delete Drive files.
-- `/api/sources/{sourceId}/payload/[metaFileId]/route.ts`: Authenticated `POST` resolves the paired payload. Drive returns a validated download URI and short-lived `drive.readonly` token. S3 returns a presigned GET URL bound to the bucket owner and ETag. In both cases the browser fetches payload bytes directly. `GET` returns 405.
+- `/api/sources/{sourceId}/payload/[metaFileId]/route.ts`: Authenticated `POST` resolves the paired payload. Drive returns a validated download URI and short-lived `drive.readonly` token. S3 returns a presigned GET URL bound to the bucket owner and ETag. Google Cloud Storage returns a signed GET URL bound to the object generation. The browser fetches payload bytes directly. `GET` returns 405.
 - `/api/sources/{sourceId}/path/route.ts`: Returns breadcrumbs from the Drive parent tree or the S3 prefix.
 
 ## Shared Client Utilities

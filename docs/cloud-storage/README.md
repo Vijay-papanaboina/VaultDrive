@@ -97,6 +97,44 @@ The pilot uses the existing VaultDrive pair layout, such as `folder/42.meta` and
 
 Configure an S3 lifecycle rule to abort incomplete multipart uploads under the vault prefix. A failed sidecar commit can leave a completed encrypted payload without its sidecar. Resume the upload to publish the sidecar, or remove the orphan through AWS once the upload is abandoned. The VaultDrive role only needs to abort multipart uploads. Live cross-account IAM and browser CORS verification are required before rollout. [S3 multipart lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
 
+## Google Cloud Storage
+
+Apply `migrations/004_gcs_sources.sql` after the preceding migrations. This connector uses Vercel OIDC, Google Workload Identity Federation, and short-lived service account impersonation. The deployment and user setup use different service accounts. VaultDrive stores connection identifiers and upload progress, while tokens and resumable URLs stay in memory.
+
+### One-time Vercel deployment setup
+
+1. Enable OIDC Federation for the Vercel project with the **Team** issuer. Enable Security Token Service and IAM Service Account Credentials APIs in the broker project. Use a dedicated workload identity pool and a broker service account with no direct bucket access.
+2. Create an OIDC provider in the pool. Configure the issuer as `https://oidc.vercel.com/<TEAM_SLUG>`, allowed audience as `https://vercel.com/<TEAM_SLUG>`, and mapping as `google.subject=assertion.sub`. Restrict the provider with this attribute condition using your actual team slug and Vercel project name.
+
+   ```text
+   assertion.sub == 'owner:<TEAM_SLUG>:project:<VERCEL_PROJECT>:environment:production'
+     && assertion.owner_id == '<VERCEL_TEAM_ID>'
+     && assertion.project_id == '<VERCEL_PROJECT_ID>'
+   ```
+
+   Grant `roles/iam.workloadIdentityUser` on the broker service account to this exact production principal. Use the numerical project number of the pool.
+
+   ```text
+   principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/subject/owner:<TEAM_SLUG>:project:<VERCEL_PROJECT>:environment:production
+   ```
+
+3. Set these variables in the Vercel production environment and redeploy. The STS audience names the Google provider resource, while the allowed OIDC audience from step 2 matches the Vercel token.
+
+   ```dotenv
+   VAULTDRIVE_GCS_BROKER_EMAIL=<BROKER_ACCOUNT>@<BROKER_PROJECT_ID>.iam.gserviceaccount.com
+   VAULTDRIVE_GCS_WIF_AUDIENCE=//iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/providers/<PROVIDER_ID>
+   ```
+
+   Use separate brokers and trust conditions for preview or local development. Local testing can use a temporary Vercel OIDC token issued for that environment. [Vercel GCP federation](https://vercel.com/docs/oidc/gcp) · [Google workload federation](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines)
+
+### Connect a bucket
+
+1. Select **Connect Google Cloud Storage** in Sources. Use the setup page's Cloud Console instructions or run its gcloud commands in the bucket owner's project to create the displayed source-specific service account and grant the broker impersonation and signing permissions on that account. Grant that account access to a private general-purpose bucket with uniform bucket-level access. Prefer a dedicated bucket per vault. VaultDrive restricts browsing and transfers to the chosen prefix, while the example IAM grants apply to the bucket.
+2. Merge the setup page's CORS rule into the bucket's existing rules. Use the exact VaultDrive origin. Read-only sources use GET. Upload-enabled sources also use PUT and DELETE. Cloud Storage's XML API serves these browser requests. The CORS rule exposes the Range header used to resume an interrupted upload. [Cloud Storage CORS](https://docs.cloud.google.com/storage/docs/cross-origin)
+3. Enter the source service account's Google Cloud project ID, the bucket name, and the optional vault prefix. Select **Verify and connect**. VaultDrive checks IAM access and whether bucket CORS allows the browser methods for this connection. To enable uploads later, select **Allow encrypted uploads** under **Upload settings**, apply the shown write grant and updated CORS rule, then save. Turning off uploads in VaultDrive stops new upload sessions. To remove the cloud-side write grant, remove the Storage Object User binding in Google Cloud and keep Storage Object Viewer for reads. Upload verification creates and deletes a zero-byte probe.
+
+The connector browses the existing numeric payload and `.meta` pairs. Signed read URLs expire after three minutes and pin the object generation. Encrypted uploads resume while the unlocked browser session remains open. VaultDrive creates the payload before publishing metadata and uses generation preconditions to guard overwrites. Consider a bucket lifecycle rule for objects ending in `.vaultdrive-pending` after at least two days to clean up abandoned sidecars. If finalization is abandoned after the payload commits, check for an orphaned encrypted payload before removing it through Google Cloud. Disconnect stops new VaultDrive requests. Revoke the broker's access and manage any previously issued upload sessions in Google Cloud when removing a connection. [Resumable upload lifecycle](https://docs.cloud.google.com/storage/docs/resumable-uploads)
+
 ## How users connect
 
 Expose a **Sources** dashboard outside the vault passphrase gate. Show a card for each connection with its label, provider, root, status, and last successful check. Start with **Add source → provider → vault location → grant access → verify → open**. Provider setup should be a focused wizard with a copyable configuration and an admin handoff link that carries setup instructions and no secrets. Offer reviewed Terraform or native deployment templates after the manual setup works. Keep the wizard pending when the storage administrator is a different person.

@@ -1,3 +1,4 @@
+import { safeObjectPath } from "./object-path";
 import { randomUUID } from "node:crypto";
 import { AbortMultipartUploadCommand, CreateMultipartUploadCommand, ListObjectsV2Command, ListPartsCommand, S3Client } from "@aws-sdk/client-s3";
 import { AssumeRoleCommand, AssumeRoleWithWebIdentityCommand, GetCallerIdentityCommand, STSClient, type Credentials } from "@aws-sdk/client-sts";
@@ -77,14 +78,6 @@ export function s3WorkloadRoleArn() {
   return arn && ROLE_ARN.test(arn) ? arn : null;
 }
 
-export function safeS3Path(path: string) {
-  return !Array.from(path).some((character) => {
-    const code = character.charCodeAt(0);
-    return character === "\\" || code < 32 || code === 127;
-  }) &&
-    path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
-}
-
 export function parseS3Settings(form: URLSearchParams): S3Settings {
   const roleArn = form.get("roleArn")?.trim() ?? "";
   const bucket = form.get("bucket")?.trim() ?? "";
@@ -97,7 +90,7 @@ export function parseS3Settings(form: URLSearchParams): S3Settings {
     /(?:--x-s3|--table-s3|-s3alias|--ol-s3|\.mrap)$/.test(bucket) ||
     !/^[a-z]{2}-[a-z]+-\d+$/.test(region) || /^(?:cn-|us-(?:gov|iso))/.test(region) ||
     Buffer.byteLength(rawPrefix) > 1000 ||
-    (rawPrefix && (!safeS3Path(rawPrefix) || /[*?$]/.test(rawPrefix)))
+    (rawPrefix && (!safeObjectPath(rawPrefix) || /[*?$]/.test(rawPrefix)))
   ) {
     throw new StorageError("Enter a valid role, bucket, AWS region, and prefix.", 400);
   }

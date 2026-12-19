@@ -14,6 +14,7 @@ import {
 } from "@/lib/resumable-payload";
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
+import { cancelGcsUpload, directGcsUpload, validateGcsUploadUrl } from "@/lib/direct-gcs-upload";
 import { storageApiPath } from "@/lib/storage-paths";
 import {
   directResumableUpload,
@@ -59,8 +60,8 @@ interface UploadSessionBase {
   context: string;
 }
 
-interface DriveUploadSession extends UploadSessionBase {
-  transport: "drive";
+interface ResumableUploadSession extends UploadSessionBase {
+  transport: "drive" | "gcs";
   sessionUrl: string;
   // Absent means a session made by an older client, whose payload still needs
   // the server-side .uploading -> final-name transition.
@@ -74,7 +75,8 @@ interface S3UploadSession extends UploadSessionBase {
   finalizationRequired: true;
 }
 
-type UploadSession = DriveUploadSession | S3UploadSession;
+type UploadSession = ResumableUploadSession | S3UploadSession;
+type RemoteUploadTarget = { sourceId: string; metaFileId: string; payloadFileId?: string; gcsSessionUrl?: string };
 
 interface NewUpload {
   folderId: string;
@@ -143,14 +145,14 @@ function isNetworkFetchError(error: unknown): error is TypeError {
   return error instanceof TypeError && /failed to fetch|network(?:error| request failed)?|load failed/i.test(error.message);
 }
 
-function uploadErrorMessage(error: unknown, finalizing = false, transport: "drive" | "s3" = "drive"): string {
+function uploadErrorMessage(error: unknown, finalizing = false, transport: UploadSession["transport"] = "drive"): string {
   if (error instanceof DOMException && error.name === "AbortError") return "Upload paused.";
   if (isNetworkFetchError(error)) {
     if (finalizing) {
       if (transport === "s3") {
         return "VaultDrive could not reach the finalization service. Your encrypted payload is already in Amazon S3; click Resume upload to retry finalization.";
       }
-      return "VaultDrive could not reach the finalization service. Your encrypted payload is already in Drive; click Resume upload to retry finalization.";
+      return "VaultDrive could not reach the finalization service. Select Resume upload to retry finalization.";
     }
     return "Connection lost. Check your internet connection and retry the upload.";
   }
@@ -178,7 +180,7 @@ async function finalizeLegacyPayload(sourceId: string, metaFileId: string, paylo
   }
 }
 
-async function finalizeS3Payload(
+async function finalizeCloudPayload(
   sourceId: string,
   metaFileId: string,
   payloadFileId: string,
@@ -203,12 +205,16 @@ class S3UploadHttpError extends Error {
   }
 }
 
-async function uploadEncryptedMeta(sessionUrl: string, encryptedMeta: Uint8Array, signal: AbortSignal): Promise<void> {
+async function uploadEncryptedMeta(
+  sessionUrl: string, encryptedMeta: Uint8Array, signal: AbortSignal, gcs = false,
+): Promise<void> {
+  const send = gcs ? directGcsUpload : directResumableUpload;
+  const provider = gcs ? "Cloud Storage" : "Google Drive";
   let offset = 0;
   while (offset < encryptedMeta.byteLength) {
     const endExclusive = Math.min(offset + DRIVE_UPLOAD_CHUNK_BYTES, encryptedMeta.byteLength);
     const finalChunk = endExclusive === encryptedMeta.byteLength;
-    const response = await directResumableUpload(
+    const response = await send(
       sessionUrl,
       `bytes ${offset}-${endExclusive - 1}/${encryptedMeta.byteLength}`,
       asUploadBody(encryptedMeta.subarray(offset, endExclusive)),
@@ -216,16 +222,16 @@ async function uploadEncryptedMeta(sessionUrl: string, encryptedMeta: Uint8Array
     );
     if (finalChunk) {
       if (response.status !== 200 && response.status !== 201) {
-        throw new Error(`Google Drive rejected encrypted metadata (HTTP ${response.status}).`);
+        throw new Error(`${provider} rejected encrypted metadata (HTTP ${response.status}).`);
       }
       return;
     }
     if (response.status !== 308) {
-      throw new Error(`Google Drive did not accept the encrypted metadata chunk (HTTP ${response.status}).`);
+      throw new Error(`${provider} did not accept the encrypted metadata chunk (HTTP ${response.status}).`);
     }
     const received = parseReceivedOffset(response);
     if (received !== endExclusive) {
-      throw new UploadProtocolError("Google Drive confirmed an unexpected encrypted metadata range.");
+      throw new UploadProtocolError(`${provider} confirmed an unexpected encrypted metadata range.`);
     }
     offset = received;
   }
@@ -260,7 +266,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
   const controllersRef = useRef(new Map<string, AbortController>());
   const setupControllersRef = useRef(new Map<string, AbortController>());
   const cleanupControllersRef = useRef(new Map<string, AbortController>());
-  const remoteTargetsRef = useRef(new Map<string, { sourceId: string; metaFileId: string; payloadFileId?: string }>());
+  const remoteTargetsRef = useRef(new Map<string, RemoteUploadTarget>());
   const cleanupPromisesRef = useRef(new Map<string, Promise<void>>());
   const cancelRequestedRef = useRef(new Set<string>());
   const readersRef = useRef(new Set<ReadableStreamDefaultReader<Uint8Array>>());
@@ -304,7 +310,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
 
   const cleanupRemoteTarget = useCallback((
     id: string,
-    target: { sourceId: string; metaFileId: string; payloadFileId?: string },
+    target: RemoteUploadTarget,
     generation: number
   ): Promise<void> => {
     if (generation !== sensitiveGenerationRef.current) {
@@ -316,6 +322,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     cleanupControllersRef.current.set(id, controller);
 
     const cleanup = (async () => {
+      if (target.gcsSessionUrl) await cancelGcsUpload(target.gcsSessionUrl, controller.signal);
       const response = await fetch(storageApiPath(target.sourceId, "upload/cleanup"), {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
@@ -361,16 +368,18 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     try {
       ensureCurrent();
       const acceptReplacementSessionUrl = (response: Response) => {
-        if (state.transport !== "drive") throw new UploadProtocolError("Drive upload state is invalid.");
+        if (state.transport !== "drive") return;
         const replacement = replacementSessionUrl(response);
         if (!replacement || replacement === state.sessionUrl) return;
         state.sessionUrl = replacement;
         sessionsRef.current[id] = state;
       };
 
-      const queryDriveStatus = async () => {
-        if (state.transport !== "drive") throw new UploadProtocolError("Drive upload state is invalid.");
-        const response = await directResumableUpload(
+      const send = state.transport === "gcs" ? directGcsUpload : directResumableUpload;
+      const resumableProvider = state.transport === "gcs" ? "Cloud Storage" : "Google Drive";
+      const queryResumableStatus = async () => {
+        if (state.transport === "s3") throw new UploadProtocolError("Resumable upload state is invalid.");
+        const response = await send(
           state.sessionUrl,
           `bytes */${state.encryptedSize}`,
           undefined,
@@ -379,10 +388,10 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         acceptReplacementSessionUrl(response);
         ensureCurrent();
         if (response.ok) return { complete: true, offset: state.encryptedSize };
-        if (response.status !== 308) throw new Error(`Google Drive rejected the upload status check (HTTP ${response.status}).`);
+        if (response.status !== 308) throw new Error(`${resumableProvider} rejected the upload status check (HTTP ${response.status}).`);
         const offset = parseReceivedOffset(response, true);
         if (!Number.isSafeInteger(offset) || offset < 0 || offset > state.encryptedSize) {
-          throw new Error("Drive returned an invalid upload offset.");
+          throw new Error(`${resumableProvider} returned an invalid upload offset.`);
         }
         return { complete: false, offset };
       };
@@ -407,7 +416,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         return { complete: offset === state.encryptedSize, offset };
       };
 
-      const queryStatus = () => state.transport === "s3" ? queryS3Status() : queryDriveStatus();
+      const queryStatus = () => state.transport === "s3" ? queryS3Status() : queryResumableStatus();
 
       const uploadS3Part = async (chunk: Uint8Array, chunkStart: number): Promise<number> => {
         if (state.transport !== "s3") throw new UploadProtocolError("Amazon S3 upload state is invalid.");
@@ -528,7 +537,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
               updateItem(id, { stage: attempts ? "retrying" : "uploading", bytesUploaded: chunkStart + sentFrom });
               const body = chunk.subarray(sentFrom);
               try {
-                const response = await directResumableUpload(
+                const response = await send(
                   state.sessionUrl,
                   `bytes ${chunkStart + sentFrom}-${chunkStart + chunk.byteLength - 1}/${state.encryptedSize}`,
                   asUploadBody(body),
@@ -538,19 +547,19 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
                 ensureCurrent();
                 if (response.status === 200 || response.status === 201) {
                   if (chunkStart + chunk.byteLength !== state.encryptedSize) {
-                    throw new UploadProtocolError("Google Drive completed a non-final encrypted payload chunk.");
+                    throw new UploadProtocolError(`${resumableProvider} completed a non-final encrypted payload chunk.`);
                   }
                   offset = state.encryptedSize;
                   sentFrom = chunk.byteLength;
                   break;
                 }
-                if (response.status !== 308) throw new Error(`Google Drive rejected the encrypted payload chunk (HTTP ${response.status}).`);
+                if (response.status !== 308) throw new Error(`${resumableProvider} rejected the encrypted payload chunk (HTTP ${response.status}).`);
                 const received = parseReceivedOffset(response);
                 if (received < chunkStart || received > chunkStart + chunk.byteLength) {
-                  throw new UploadProtocolError("Google Drive confirmed an unexpected upload offset.");
+                  throw new UploadProtocolError(`${resumableProvider} confirmed an unexpected upload offset.`);
                 }
                 if (received <= chunkStart + sentFrom) {
-                  throw new UploadProtocolError("Google Drive did not advance the confirmed upload offset.");
+                  throw new UploadProtocolError(`${resumableProvider} did not advance the confirmed upload offset.`);
                 }
                 sentFrom = received - chunkStart;
                 offset = received;
@@ -561,7 +570,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
                 const retryStatus = await queryStatus();
                 ensureCurrent();
                 if (retryStatus.complete) { offset = state.encryptedSize; sentFrom = chunk.byteLength; break; }
-                if (retryStatus.offset < chunkStart || retryStatus.offset > chunkStart + chunk.byteLength) throw new Error("Drive resumed outside the current encrypted chunk.");
+                if (retryStatus.offset < chunkStart || retryStatus.offset > chunkStart + chunk.byteLength) throw new Error(`${resumableProvider} resumed outside the current encrypted chunk.`);
                 sentFrom = retryStatus.offset - chunkStart;
                 offset = retryStatus.offset;
                 await new Promise((resolve) => setTimeout(resolve, 1000 * attempts));
@@ -583,11 +592,15 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       if (offset !== state.encryptedSize) {
         throw new Error(state.transport === "s3"
           ? "Encrypted stream ended before Amazon S3 received all bytes."
-          : "Encrypted stream ended before Drive received all bytes.");
+          : `Encrypted stream ended before ${resumableProvider} received all bytes.`);
       }
-      if (state.transport === "s3") {
+      if (state.transport === "gcs") {
+        const target = remoteTargetsRef.current.get(id);
+        if (target) delete target.gcsSessionUrl;
+      }
+      if (state.transport === "s3" || state.transport === "gcs") {
         updateItem(id, { stage: "finalizing", bytesUploaded: offset, error: undefined });
-        await finalizeS3Payload(state.sourceId, state.metaFileId, state.payloadFileId, requestSignal);
+        await finalizeCloudPayload(state.sourceId, state.metaFileId, state.payloadFileId, requestSignal);
         ensureCurrent();
       } else if (state.finalizationRequired !== false) {
         updateItem(id, { stage: "finalizing", bytesUploaded: offset, error: undefined });
@@ -676,15 +689,16 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         transport?: unknown;
         bucketOwner?: unknown;
       };
+      const expectedTransport = provider === "google-drive" ? undefined : provider;
       const fileIdPattern = provider === "s3" ? /^[A-Za-z0-9_-]{1,1380}$/ : /^[A-Za-z0-9_-]{1,256}$/;
       if (typeof meta.metaFile?.id !== "string" || !fileIdPattern.test(meta.metaFile.id)) {
         throw new Error(provider === "s3" ? "Amazon S3 returned an invalid metadata upload session." : "Drive returned an invalid metadata upload session.");
       }
-      if ((provider === "s3") !== (meta.transport === "s3")) {
+      if (meta.transport !== expectedTransport) {
         throw new Error("The storage provider returned an unexpected metadata upload transport.");
       }
       createdMetaFileId = meta.metaFile.id;
-      const remoteTarget = { sourceId, metaFileId: createdMetaFileId };
+      const remoteTarget: RemoteUploadTarget = { sourceId, metaFileId: createdMetaFileId };
       remoteTargetsRef.current.set(id, remoteTarget);
       updateItem(id, { stage: "meta", metaFileId: createdMetaFileId });
       if (provider === "s3") {
@@ -699,8 +713,12 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
           setupController.signal,
         );
       } else {
-        if (typeof meta.sessionUrl !== "string") throw new Error("Drive returned an invalid metadata upload session.");
-        await uploadEncryptedMeta(validateDriveUploadSessionUrl(meta.sessionUrl), encryptedMeta, setupController.signal);
+        const gcs = provider === "gcs";
+        if (typeof meta.sessionUrl !== "string") throw new Error("Invalid metadata upload session.");
+        const sessionUrl = gcs ? validateGcsUploadUrl(meta.sessionUrl) : validateDriveUploadSessionUrl(meta.sessionUrl);
+        if (gcs) remoteTarget.gcsSessionUrl = sessionUrl;
+        await uploadEncryptedMeta(sessionUrl, encryptedMeta, setupController.signal, gcs);
+        delete remoteTarget.gcsSessionUrl;
       }
       ensureCurrent();
 
@@ -723,14 +741,17 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         partSize?: unknown;
         finalizationRequired?: unknown;
       };
-      if ((provider === "s3") !== (session.transport === "s3")) {
+      if (session.transport !== expectedTransport) {
         throw new Error("The storage provider returned an unexpected payload upload transport.");
       }
       if (typeof session.payloadFileId !== "string" || !fileIdPattern.test(session.payloadFileId)) {
         throw new Error(provider === "s3" ? "Amazon S3 returned an invalid payload upload session." : "Drive returned an invalid payload upload session.");
       }
       createdPayloadFileId = session.payloadFileId;
-      remoteTargetsRef.current.set(id, { sourceId, metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
+      remoteTarget.payloadFileId = createdPayloadFileId;
+      if (provider === "gcs" && typeof session.sessionUrl === "string") {
+        remoteTarget.gcsSessionUrl = validateGcsUploadUrl(session.sessionUrl);
+      }
       updateItem(id, { metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId });
       const sealedContext = await sealUploadContext(identity, context);
       let state: UploadSession;
@@ -750,10 +771,11 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
           context: sealedContext, finalizationRequired: true,
         };
       } else {
-        if (typeof session.sessionUrl !== "string") throw new Error("Drive returned an invalid payload upload session.");
+        if (typeof session.sessionUrl !== "string") throw new Error("Invalid payload upload session.");
         state = {
           id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor,
-          transport: "drive", sessionUrl: validateDriveUploadSessionUrl(session.sessionUrl),
+          transport: provider === "gcs" ? "gcs" : "drive",
+          sessionUrl: remoteTarget.gcsSessionUrl ?? validateDriveUploadSessionUrl(session.sessionUrl),
           metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
           context: sealedContext,
           finalizationRequired: typeof session.finalizationRequired === "boolean" ? session.finalizationRequired : undefined,

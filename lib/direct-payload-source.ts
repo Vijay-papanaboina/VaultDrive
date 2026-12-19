@@ -37,7 +37,11 @@ export interface S3PayloadSession extends PayloadSession {
   bucketOwner: string;
 }
 
-export type DirectPayloadSession = DrivePayloadSession | S3PayloadSession;
+export interface GcsPayloadSession extends PayloadSession {
+  transport: "gcs";
+}
+
+export type DirectPayloadSession = DrivePayloadSession | S3PayloadSession | GcsPayloadSession;
 
 export interface DirectPayloadSourceOptions {
   signal?: AbortSignal;
@@ -134,6 +138,7 @@ function parseSession(value: unknown): DirectPayloadSession {
   }
   const session = value as Record<string, unknown>;
   if (session.transport === "s3") return parseS3Session(session);
+  if (session.transport === "gcs") return parseGcsSession(session);
   const allowedKeys = new Set([
     "downloadUri",
     "partialDownloadAllowed",
@@ -222,6 +227,28 @@ function parseS3Session(session: Record<string, unknown>): S3PayloadSession {
     throw new Error("The S3 download session is invalid.");
   }
   return { transport: "s3", downloadUri: url.href, payloadFileId, encryptedSize, expiresAt, etag, bucketOwner, partialDownloadAllowed: true };
+}
+
+function parseGcsSession(session: Record<string, unknown>): GcsPayloadSession {
+  const { downloadUri, payloadFileId, encryptedSize, expiresAt } = session;
+  if (typeof downloadUri !== "string" || downloadUri.length > 16_384 ||
+      typeof payloadFileId !== "string" || !PAYLOAD_FILE_ID.test(payloadFileId) ||
+      typeof encryptedSize !== "number" || !Number.isSafeInteger(encryptedSize) || encryptedSize <= 0 ||
+      typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
+      session.partialDownloadAllowed !== true) {
+    throw new Error("The Cloud Storage download session is invalid.");
+  }
+  const url = new URL(downloadUri);
+  if (url.origin !== "https://storage.googleapis.com" || url.username || url.password || url.hash ||
+      !/^\/[a-z0-9._-]+\/(?:.*\/)?\d{1,32}$/.test(url.pathname) ||
+      url.searchParams.get("X-Goog-Algorithm") !== "GOOG4-RSA-SHA256" ||
+      url.searchParams.get("X-Goog-SignedHeaders") !== "host" ||
+      !/^[a-f0-9]{128,1024}$/.test(url.searchParams.get("X-Goog-Signature") ?? "") ||
+      url.searchParams.getAll("generation").length !== 1 ||
+      !/^\d{1,24}$/.test(url.searchParams.get("generation") ?? "")) {
+    throw new Error("The Cloud Storage download session is invalid.");
+  }
+  return { transport: "gcs", downloadUri: url.href, payloadFileId, encryptedSize, expiresAt, partialDownloadAllowed: true };
 }
 
 function validateRange(range: DirectPayloadRange | undefined): DirectPayloadRange | undefined {
@@ -459,7 +486,7 @@ export function createDirectPayloadSource(
     if (currentSession.transport === "s3") {
       headers.set("If-Match", currentSession.etag);
       headers.set("X-Amz-Expected-Bucket-Owner", currentSession.bucketOwner);
-    } else {
+    } else if (currentSession.transport === undefined) {
       headers.set("Authorization", `Bearer ${currentSession.accessToken}`);
       if (currentSession.resourceKey) {
         headers.set("X-Goog-Drive-Resource-Keys", `${currentSession.payloadFileId}/${currentSession.resourceKey}`);
@@ -525,7 +552,8 @@ export function createDirectPayloadSource(
         throw error;
       }
 
-      const provider = currentSession.transport === "s3" ? "Amazon S3" : "Google Drive";
+      const provider = currentSession.transport === "s3" ? "Amazon S3"
+        : currentSession.transport === "gcs" ? "Google Cloud Storage" : "Google Drive";
       if (AUTH_RETRY_STATUSES.has(response.status)) {
         await discardBody(response);
         if (staleSession) throw payloadResponseError(response.status, provider);

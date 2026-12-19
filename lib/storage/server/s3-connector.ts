@@ -1,3 +1,4 @@
+import { safeObjectPath } from "./object-path";
 import { createHash } from "node:crypto";
 import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -5,7 +6,7 @@ import type { S3PayloadSession } from "@/lib/direct-payload-source";
 import type { BreadcrumbItem, DriveFolder, DriveMetaFile } from "@/types";
 import type { StorageConnector } from "./connector";
 import { StorageError } from "./error";
-import { expectedBucketOwner, getS3Access, safeS3Path, s3Error } from "./s3-access";
+import { expectedBucketOwner, getS3Access, s3Error } from "./s3-access";
 import type { S3Settings } from "./s3-connections";
 import { s3UploadMethods } from "./s3-upload";
 
@@ -20,7 +21,7 @@ function encodePath(path: string) {
 function decodePath(id: string, prefix: string) {
   if (!/^s3_[A-Za-z0-9_-]{1,1366}$/.test(id)) throw new StorageError("Invalid S3 entry.", 400);
   const path = Buffer.from(id.slice(3), "base64url").toString("utf8");
-  if (encodePath(path) !== id || !safeS3Path(path) || Buffer.byteLength(prefix + path) > 1024) {
+  if (encodePath(path) !== id || !safeObjectPath(path) || Buffer.byteLength(prefix + path) > 1024) {
     throw new StorageError("Invalid S3 entry.", 400);
   }
   return path;
@@ -86,7 +87,7 @@ export function s3Connector(sourceId: string, label: string, settings: S3Setting
             if (!child?.startsWith(prefix) || !child.endsWith("/")) continue;
             const name = child.slice(prefix.length, -1);
             const path = relativePath(child).slice(0, -1);
-            if (name && !name.includes("/") && safeS3Path(path)) folders.push({ id: encodePath(path), name });
+            if (name && !name.includes("/") && safeObjectPath(path)) folders.push({ id: encodePath(path), name });
           }
         }
         return folders;
