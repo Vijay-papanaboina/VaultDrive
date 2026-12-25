@@ -47,7 +47,7 @@ export async function listStorageSources(ownerId: string) {
     );
     for (const { id } of rows) enabled.add(id);
   }
-  return result.rows.map((source) => ({ ...source, allowUploads: source.provider === "google-drive" || enabled.has(source.id) }));
+  return result.rows.map((source) => ({ ...source, allowUploads: ["google-drive", "onedrive"].includes(source.provider) || enabled.has(source.id) }));
 }
 
 export async function getOwnedSource(ownerId: string, id: string): Promise<StorageConnection | null> {
@@ -70,15 +70,16 @@ export async function createPendingDriveSource(
   googleSubject: string,
   label: string,
   seal: (id: string) => string,
+  provider: "google-drive" | "onedrive" = "google-drive",
 ) {
   const id = randomUUID();
   await database.query(
     `WITH expired AS (
-      DELETE FROM storage_connections WHERE provider = 'google-drive' AND root_folder_id IS NULL AND created_at <= now() - interval '1 hour'
+      DELETE FROM storage_connections WHERE provider = $6 AND root_folder_id IS NULL AND created_at <= now() - interval '1 hour'
     )
     INSERT INTO storage_connections (id, owner_id, provider, label, google_subject, credential)
-    VALUES ($1, $2, 'google-drive', $3, $4, $5)`,
-    [id, ownerId, label, googleSubject, seal(id)],
+    VALUES ($1, $2, $6, $3, $4, $5)`,
+    [id, ownerId, label, googleSubject, seal(id), provider],
   );
   return id;
 }
@@ -89,15 +90,15 @@ export async function activateDriveSource(
   label: string,
   rebind: (source: StorageConnection, id: string) => string,
 ) {
-  if (source.provider !== "google-drive" || !source.googleSubject) return null;
+  if (!["google-drive", "onedrive"].includes(source.provider) || !source.googleSubject) return null;
   const client = await database.connect();
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [source.ownerId, source.googleSubject]);
     const pending = await client.query<StorageConnection>(
-      `SELECT ${connectionFields} FROM storage_connections WHERE owner_id = $1 AND id = $2
+      `SELECT ${connectionFields} FROM storage_connections WHERE owner_id = $1 AND id = $2 AND provider = $3
         AND root_folder_id IS NULL AND created_at > now() - interval '1 hour' FOR UPDATE`,
-      [source.ownerId, source.id],
+      [source.ownerId, source.id, source.provider],
     );
     const current = pending.rows[0];
     if (!current) {

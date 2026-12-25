@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { ArrowLeft, ChevronRight, Folder } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { auth } from "@/lib/auth";
+import { oneDriveGraph, encodeId } from "@/lib/storage/server/onedrive-graph";
 import { listFolders } from "@/lib/google-drive";
 import { getOwnedSource } from "@/lib/storage/server/connections";
 import { getDriveAccessToken } from "@/lib/storage/server/google-credentials";
@@ -18,12 +19,22 @@ export default async function DriveSetupPage({ params, searchParams }: {
   if (!session) redirect("/");
   const { sourceId } = await params;
   const source = await getOwnedSource(session.user.id, sourceId);
-  if (!source || source.provider !== "google-drive") redirect("/sources");
+  if (!source || !["google-drive", "onedrive"].includes(source.provider)) redirect("/sources");
   if (source.rootFolderId) redirect(storageBrowsePath(source.id));
   const { folder } = await searchParams;
   const base = `/sources/${source.id}/setup`;
+  const microsoft = source.provider === "onedrive";
+  const drive = microsoft ? "OneDrive" : "My Drive";
   const listing = await (async () => {
     try {
+      if (microsoft) {
+        const graph = oneDriveGraph(source);
+        const path = await graph.path(typeof folder === "string" ? folder : "root");
+        const current = path.at(-1)!;
+        const folders = (await graph.children(current.id)).filter(item => item.folder)
+          .map(item => ({ id: encodeId(item.id), name: item.name }));
+        return { current, folders, path };
+      }
       const { accessToken } = await getDriveAccessToken(source);
       const root = await getDriveFolder(accessToken, "root");
       const path = await scopedDriveFolderPath(accessToken, root.id, typeof folder === "string" ? folder : "root");
@@ -40,15 +51,17 @@ export default async function DriveSetupPage({ params, searchParams }: {
       <Link href="/sources" className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
         <ArrowLeft className="size-4" /> Sources
       </Link>
-      <h1 className="text-2xl font-semibold">Choose a Drive folder</h1>
+      <h1 className="text-2xl font-semibold">Choose a {microsoft ? "OneDrive" : "Drive"} folder</h1>
       <p className="mt-2 break-all text-sm text-muted-foreground">{source.label}</p>
-      <p className="mt-2 text-sm text-muted-foreground">VaultDrive browses the folder you select. Direct downloads and previews use a short-lived Google token that can read across this Drive account.</p>
+      <p className="mt-2 text-sm text-muted-foreground">{microsoft
+        ? "Microsoft grants VaultDrive read and write access to your OneDrive. VaultDrive browses the folder you select and uses temporary links for transfers."
+        : "VaultDrive browses the folder you select. Direct downloads and previews use a short-lived Google token that can read across this Drive account."}</p>
       {listing ? (
         <div className="mt-6 space-y-3">
           <nav aria-label="Drive folder path" className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
             {listing.path.map((entry, index) => (
               <Link key={entry.id} href={index === 0 ? base : `${base}?folder=${encodeURIComponent(entry.id)}`} className="break-all hover:text-foreground">
-                {index === 0 ? "My Drive" : entry.name}
+                {index === 0 ? drive : entry.name}
               </Link>
             ))}
           </nav>
@@ -65,7 +78,7 @@ export default async function DriveSetupPage({ params, searchParams }: {
           </ul>
           <form action={`/api/sources/${source.id}/root`} method="post">
             <input type="hidden" name="folderId" value={listing.current.id} />
-            <Button type="submit">{listing.path.length === 1 ? "Use My Drive" : "Use this folder"}</Button>
+            <Button type="submit">{listing.path.length === 1 ? "Use " + drive : "Use this folder"}</Button>
           </form>
         </div>
       ) : (

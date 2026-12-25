@@ -10,7 +10,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
     const source = await getOwnedSource(user.id, sourceId);
     if (source) {
       await removeStorageSource(user.id, sourceId);
-      if (source.provider === "s3") {
+      if (source.provider === "onedrive") {
+        const { forgetOneDrive } = await import("@/lib/storage/server/onedrive-credentials");
+        forgetOneDrive(source.id);
+      } else if (source.provider === "s3") {
         const { forgetS3Access } = await import("@/lib/storage/server/s3-access");
         forgetS3Access(source.id);
       } else if (source.provider === "gcs") {

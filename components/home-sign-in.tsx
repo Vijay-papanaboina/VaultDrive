@@ -101,7 +101,7 @@ export function HomeSignIn() {
         {/* Badge */}
         <div className="flex items-center gap-2 rounded-full border border-violet-500/30 bg-violet-500/10 px-4 py-1.5 text-xs font-medium text-violet-300 backdrop-blur-sm">
           <Shield className="h-3.5 w-3.5" />
-          Age-encrypted · Client-side decryption · Drive-readonly
+          Age-encrypted · Client-side decryption
         </div>
 
         {/* Headline */}
@@ -117,7 +117,7 @@ export function HomeSignIn() {
             <code className="rounded bg-white/5 px-1.5 py-0.5 text-sm font-mono text-white/80">
               .meta
             </code>{" "}
-            sidecar files from Google Drive, decrypts them in your browser, and
+            sidecar files from your connected storage, decrypts them in your browser, and
             shows you a rich browsable view of your storage. Browsing stays
             lightweight, while requested original files stream and decrypt in
             your browser.

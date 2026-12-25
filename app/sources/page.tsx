@@ -8,6 +8,7 @@ import { auth } from "@/lib/auth";
 import { listStorageSources } from "@/lib/storage/server/connections";
 import { azureFederationConfig } from "@/lib/storage/server/azure-access";
 import { gcsBrokerConfig } from "@/lib/storage/server/gcs-access";
+import { oneDriveAvailable } from "@/lib/storage/server/onedrive-credentials";
 import { googleStorageConfig } from "@/lib/storage/server/google-credentials";
 import { s3WorkloadRoleArn } from "@/lib/storage/server/s3-access";
 import { storageBrowsePath } from "@/lib/storage-paths";
@@ -18,6 +19,8 @@ const notices: Record<string, string> = {
   "gcs-not-configured": "Google Cloud Storage is unavailable. Ask your VaultDrive administrator to configure Vercel workload federation.",
   "s3-not-configured": "Amazon S3 connections are unavailable. Ask your VaultDrive administrator to configure the AWS workload role.",
   "invalid-request": "The connection attempt expired or no longer matches this session. Connect again to continue.",
+  "onedrive-cancelled": "OneDrive access was cancelled. You are still signed in.",
+  "onedrive-failed": "OneDrive could not be connected. Check the Microsoft app settings and try again.",
   cancelled: "Google Drive access was not granted. You are still signed in.",
   "connection-failed": "Google Drive could not be connected. Try again and allow the requested permissions.",
 };
@@ -37,6 +40,7 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
   }
   const providers = {
     googleDrive: driveAvailable,
+    onedrive: oneDriveAvailable(),
     s3: Boolean(s3WorkloadRoleArn()),
     gcs: Boolean(gcsBrokerConfig()),
     azure: Boolean(azureFederationConfig()),
@@ -65,7 +69,7 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
           {sources.map((source) => {
             const objectStorage = source.provider === "s3" || source.provider === "gcs" || source.provider === "azure";
             const setupPath = `/sources/${source.id}/setup${objectStorage ? "/" + source.provider : ""}`;
-            const provider = source.provider === "azure" ? "Azure Blob Storage"
+            const provider = source.provider === "onedrive" ? "OneDrive" : source.provider === "google-drive" ? "Google Drive" : source.provider === "azure" ? "Azure Blob Storage"
               : source.provider === "gcs" ? "Google Cloud Storage" : "Amazon S3";
             return (
               <li key={source.id} className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
@@ -80,7 +84,7 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
                         ? source.rootFolderId
                           ? `${provider} · ${source.allowUploads ? "Uploads enabled" : "Read only"}`
                           : provider + " · Configure bucket"
-                        : source.rootFolderId ? "Google Drive" : "Google Drive · Choose folder"}
+                        : source.rootFolderId ? provider : provider + " · Choose folder"}
                     </span>
                   </span>
                 </Link>

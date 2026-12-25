@@ -80,7 +80,7 @@ function cacheItemThumbnailUrl(item: unknown): string | undefined {
 
 export function FileDeleteProvider({ children }: { children: React.ReactNode }) {
   const { registerSensitiveCleanup } = useCrypto();
-  const { sourceId } = useStorageSource();
+  const { sourceId, provider } = useStorageSource();
   const { uploadItems } = useFileUpload();
   const { preview, closePreview } = useMediaPreview();
   const { removeFileSelection } = useSelection();
@@ -299,7 +299,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
               {bulk ? `Move ${targets.length} ${targets.length === 1 ? "remaining file pair" : "remaining file pairs"} to Trash?` : "Move file pair to Trash?"}
             </DialogTitle>
             <DialogDescription className="text-muted-foreground text-xs leading-normal">
-              {bulk ? "For each pair, both the encrypted .meta file and its paired payload will move to Google Drive Trash, where they can be restored." : "Both the encrypted metadata and its paired original will move to Google Drive Trash, where they can be restored."}
+              {bulk ? `For each pair, both the encrypted .meta file and its paired payload will move to ${provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.` : `Both the encrypted metadata and its paired original will move to ${provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.`}
             </DialogDescription>
           </DialogHeader>
 

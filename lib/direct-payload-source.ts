@@ -1,5 +1,6 @@
 "use client";
 
+import { oneDriveUrl } from "@/lib/onedrive-url";
 import { azureBlobUrl } from "@/lib/direct-azure-upload";
 
 const READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
@@ -48,7 +49,12 @@ export interface AzurePayloadSession extends PayloadSession {
   etag: string;
 }
 
-export type DirectPayloadSession = DrivePayloadSession | S3PayloadSession | GcsPayloadSession | AzurePayloadSession;
+interface OneDriveSession extends PayloadSession {
+  transport: "onedrive";
+  revision: string;
+}
+
+export type DirectPayloadSession = OneDriveSession | DrivePayloadSession | S3PayloadSession | GcsPayloadSession | AzurePayloadSession;
 
 export interface DirectPayloadSourceOptions {
   signal?: AbortSignal;
@@ -144,6 +150,17 @@ function parseSession(value: unknown): DirectPayloadSession {
     throw new Error("The direct download session is invalid.");
   }
   const session = value as Record<string, unknown>;
+  if (session.transport === "onedrive") {
+    const { payloadFileId, encryptedSize, expiresAt, revision } = session;
+    if (typeof payloadFileId !== "string" || !PAYLOAD_FILE_ID.test(payloadFileId) ||
+      typeof encryptedSize !== "number" || !Number.isSafeInteger(encryptedSize) || encryptedSize <= 0 ||
+      typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
+      typeof revision !== "string" || !revision || revision.length > 1024 || session.partialDownloadAllowed !== true) {
+      throw new Error("Invalid OneDrive download session.");
+    }
+    return { transport: "onedrive", downloadUri: oneDriveUrl(session.downloadUri, "read"),
+      payloadFileId, encryptedSize, expiresAt, revision, partialDownloadAllowed: true };
+  }
   if (session.transport === "s3") return parseS3Session(session);
   if (session.transport === "gcs") return parseGcsSession(session);
   if (session.transport === "azure") return parseAzureSession(session);
@@ -390,6 +407,7 @@ export function createDirectPayloadSource(
     ? AbortSignal.any([lifetimeController.signal, parentSignal])
     : lifetimeController.signal;
   let closed = false;
+  let pinnedOneDriveRevision: string | undefined;
   let session: DirectPayloadSession | null = null;
   let pendingSession: Promise<DirectPayloadSession> | null = null;
   let pinnedPayloadFileId: string | null = null;
@@ -450,12 +468,14 @@ export function createDirectPayloadSource(
       const nextSession = parseSession(body);
       if (closed || lifetimeSignal.aborted) throw abortError();
       if (
+        (pinnedOneDriveRevision !== undefined && (nextSession.transport !== "onedrive" || nextSession.revision !== pinnedOneDriveRevision)) ||
         (pinnedPayloadFileId !== null && nextSession.payloadFileId !== pinnedPayloadFileId) ||
         (pinnedEncryptedSize !== null && nextSession.encryptedSize !== pinnedEncryptedSize)
       ) {
         throw new Error("The encrypted payload changed while downloading. Start the download again.");
       }
 
+      if (nextSession.transport === "onedrive") pinnedOneDriveRevision = nextSession.revision;
       pinnedPayloadFileId ??= nextSession.payloadFileId;
       pinnedEncryptedSize ??= nextSession.encryptedSize;
       session = nextSession;
@@ -580,7 +600,7 @@ export function createDirectPayloadSource(
 
       const provider = currentSession.transport === "s3" ? "Amazon S3"
         : currentSession.transport === "gcs" ? "Google Cloud Storage"
-          : currentSession.transport === "azure" ? "Azure Blob Storage" : "Google Drive";
+          : currentSession.transport === "azure" ? "Azure Blob Storage" : currentSession.transport === "onedrive" ? "OneDrive" : "Google Drive";
       if (AUTH_RETRY_STATUSES.has(response.status)) {
         await discardBody(response);
         if (staleSession) throw payloadResponseError(response.status, provider);

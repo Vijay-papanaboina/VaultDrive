@@ -165,6 +165,175 @@ function request(location, actor, { method = "GET", body, contentType, origin: s
   return new Request(new URL(location, origin), { method, body, headers });
 }
 
+async function testOneDrive(owner, outsider) {
+  const { POST: connect } = await import("../app/api/sources/connect/onedrive/route.ts");
+  const { GET: confirm } = await import("../app/api/sources/connect/onedrive/callback/route.ts");
+  const { directOneDriveUpload, ONE_DRIVE_CHUNK_BYTES } = await import("../lib/direct-onedrive-upload.ts");
+  const { createDirectPayloadSource } = await import("../lib/direct-payload-source.ts");
+  const { encodeId } = await import("../lib/storage/server/onedrive-graph.ts");
+  const previous = globalThis.fetch;
+  process.env.STORAGE_MICROSOFT_ID = "fixture-app";
+  process.env.STORAGE_MICROSOFT_SECRET = "fixture-secret";
+  const items = new Map();
+  const sessions = new Map();
+  const date = "2026-01-01T00:00:00Z";
+  const driveId = "fixture-drive";
+  const add = (id, name, parent, size) => {
+    const item = {
+      id, name, size: size ?? 0, parentReference: { driveId, id: parent }, lastModifiedDateTime: date,
+      eTag: '"revision-1"', ...(size ? { file: {}, "@microsoft.graph.downloadUrl": "https://a.files.1drv.com/" + id } : { folder: {} }),
+    };
+    items.set(id, item);
+    return item;
+  };
+  add("root!1", "OneDrive", undefined);
+  add("root!2", "Vault", "root!1");
+  add("root!3", "Outside", "root!1");
+  add("root!4", "88.meta", "root!3", 4);
+  add("root!5", "report.docx", "root!2", 4);
+  add("root!6", "report.docx.meta", "root!2", 4);
+  const missing = () => new Response(null, { status: 404 });
+  let challenge;
+  let failPublish = false;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input);
+    const headers = new Headers(init.headers);
+    if (url.hostname === "login.microsoftonline.com") {
+      const form = init.body;
+      if (form.get("grant_type") === "authorization_code") {
+        assert.equal(createHash("sha256").update(form.get("code_verifier")).digest("base64url"), challenge);
+      } else assert.equal(form.get("refresh_token"), "microsoft-refresh");
+      return Response.json({ token_type: "Bearer", scope: "Files.ReadWrite", expires_in: 3600,
+        access_token: "microsoft-access", refresh_token: "microsoft-refresh" });
+    }
+    if (url.hostname === "a.files.1drv.com") {
+      assert.equal(headers.has("Authorization"), false);
+      const item = items.get(url.pathname.slice(1));
+      const range = headers.get("Range");
+      if (range) return new Response(new Uint8Array(4), { status: 206, headers: { "Content-Length": "4", "Content-Range": "bytes 0-3/" + item.size } });
+      return new Response(new Uint8Array(item.size));
+    }
+    if (url.hostname === "a.up.1drv.com") {
+      assert.equal(headers.has("Authorization"), false);
+      const stage = sessions.get(url.href);
+      if (!stage) return missing();
+      if (init.method === "GET") return Response.json({ nextExpectedRanges: [stage.offset + "-"] });
+      const [, start, end, size] = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers.get("Content-Range"));
+      assert.equal(Number(start), stage.offset);
+      stage.offset = Number(end) + 1;
+      if (stage.offset < Number(size)) return Response.json({ nextExpectedRanges: [stage.offset + "-"] }, { status: 202 });
+      sessions.delete(url.href);
+      return Response.json(add(randomUUID(), stage.name, stage.parent, Number(size)), { status: 201 });
+    }
+    assert.equal(url.hostname, "graph.microsoft.com");
+    assert.equal(headers.get("Authorization"), "Bearer microsoft-access");
+    const path = decodeURIComponent(url.pathname).slice("/v1.0/me/drive".length);
+    if (!path) return Response.json({ id: driveId, owner: { user: { displayName: "Fixture" } } });
+    const [, id, suffix] = /^\/items\/([^/:]+)(.*)$/.exec(path) ?? ["", "root!1", ""];
+    const item = items.get(id);
+    if (!item) return missing();
+    const children = [...items.values()].filter(x => x.parentReference.id === id);
+    if (suffix === "/children") return Response.json({ value: children });
+    if (suffix.endsWith(":/createUploadSession")) {
+      const name = JSON.parse(init.body).item.name;
+      const uploadUrl = "https://a.up.1drv.com/up/" + randomUUID();
+      sessions.set(uploadUrl, { name, parent: id, offset: 0 });
+      return Response.json({ uploadUrl });
+    }
+    if (suffix.startsWith(":/")) {
+      const child = children.find(child => child.name === suffix.slice(2));
+      return child ? Response.json(child) : missing();
+    }
+    if (init.method === "PATCH" || init.method === "PUT" || init.method === "DELETE") {
+      assert.equal(headers.get("If-Match"), item.eTag);
+      if (init.method === "DELETE") {
+        items.delete(id);
+        return new Response(null, { status: 204 });
+      }
+      if (init.method === "PATCH") {
+        const { name } = JSON.parse(init.body);
+        if (failPublish && name.endsWith(".meta")) return new Response(null, { status: 503 });
+        item.name = name;
+      }
+      item.eTag = '"revision-2"';
+    }
+    return Response.json(item);
+  };
+  try {
+    const begin = await connect(request("/api/sources/connect/onedrive", owner, { method: "POST" }));
+    const authUrl = new URL(begin.headers.get("location"));
+    assert.equal(authUrl.searchParams.get("scope"), "offline_access Files.ReadWrite");
+    challenge = authUrl.searchParams.get("code_challenge");
+    const redirect = "/api/sources/connect/onedrive/callback?code=fixture&state=" + authUrl.searchParams.get("state");
+    assert.match((await confirm(request(redirect, outsider))).headers.get("location"), /invalid-request/);
+    const result = await confirm(request(redirect, owner));
+    const sourceId = new URL(result.headers.get("location")).pathname.split("/")[2];
+    assert.match((await confirm(request(redirect, owner))).headers.get("location"), /invalid-request/);
+    const pending = await getOwnedSource(owner.user.id, sourceId);
+    assert.equal(pending.provider, "onedrive");
+    assert.ok(!pending.credential.includes("microsoft-refresh"));
+    const scoped = "/api/sources/" + sourceId;
+    const context = { params: Promise.resolve({ sourceId }) };
+    const post = { method: "POST", contentType: "application/x-www-form-urlencoded", body: "folderId=" + encodeId("root!2") };
+    assert.equal((await activate(request(scoped + "/root", owner, post), context)).status, 303);
+    assert.equal((await folders(request(scoped + "/folders", outsider), context)).status, 404);
+    assert.equal((await folders(request(scoped + "/folders?parentId=" + encodeId("root!3"), owner), context)).status, 404);
+    const fileContext = fileId => ({ params: Promise.resolve({ sourceId, fileId }) });
+    assert.equal((await metadata(request(scoped + "/meta", owner), fileContext(encodeId("root!4")))).status, 404);
+    const unrelated = request(scoped + "/meta", owner, { method: "DELETE", contentType: "application/json",
+      body: JSON.stringify({ expectedMetaName: "report.docx.meta", expectedModifiedTime: date }) });
+    assert.equal((await trashMetadata(unrelated, fileContext(encodeId("root!6")))).status, 404);
+    assert.ok(items.has("root!5") && items.has("root!6"));
+    const control = (action, body) => upload(request(scoped + "/upload/" + action, owner, {
+      method: "POST", contentType: "application/json", body: JSON.stringify(body),
+    }), { params: Promise.resolve({ sourceId, action }) });
+    const meta = await (await control("meta", { folderId: "root", encryptedMetaSize: 4, opaqueId: "123" })).json();
+    const metaFileId = meta.metaFile.id;
+    const signal = AbortSignal.timeout(10_000);
+    assert.equal((await directOneDriveUpload(meta.sessionUrl, "bytes 0-3/4", new ArrayBuffer(4), signal)).status, 201);
+    assert.equal((await control("meta-complete", { metaFileId })).status, 200);
+    const size = ONE_DRIVE_CHUNK_BYTES + 4;
+    const session = await (await control("session", { metaFileId, encryptedSize: size })).json();
+    const chunk = await directOneDriveUpload(session.sessionUrl, "bytes 0-" + (size - 5) + "/" + size, new ArrayBuffer(size - 4), signal);
+    assert.equal(chunk.status, 308);
+    const status = await directOneDriveUpload(session.sessionUrl, "bytes */" + size, undefined, signal);
+    assert.equal(status.headers.get("Range"), chunk.headers.get("Range"));
+    assert.equal((await directOneDriveUpload(session.sessionUrl, "bytes " + (size - 4) + "-" + (size - 1) + "/" + size, new ArrayBuffer(4), signal)).status, 201);
+    assert.equal((await (await control("status", { metaFileId })).json()).offset, size);
+    const complete = () => control("complete", { metaFileId, payloadFileId: session.payloadFileId });
+    failPublish = true;
+    assert.equal((await complete()).status, 502);
+    assert.deepEqual((await (await metadataList(request(scoped + "/meta", owner), context)).json()).files, []);
+    failPublish = false;
+    const { file } = await (await complete()).json();
+    assert.equal(file.name, "123.meta");
+    assert.equal((await complete()).status, 200);
+    assert.equal((await control("meta", { folderId: "root", encryptedMetaSize: 4, opaqueId: "123" })).status, 409);
+    const read = await payload(request(scoped + "/payload", owner, { method: "POST" }), { params: Promise.resolve({ sourceId, metaFileId: file.id }) });
+    const link = await read.json();
+    assert.equal(link.transport, "onedrive");
+    assert.equal(link.accessToken, undefined);
+    const source = createDirectPayloadSource(file.id, {
+      sessionUrl: scoped + "/payload/" + file.id,
+      fetchImpl: (input, init) => String(input).startsWith("/api/") ? Response.json(link) : fetch(input, init),
+    });
+    assert.equal((await source.fetch({ start: 0, end: 3 })).status, 206);
+    source.close();
+    const metaResponse = await metadata(request(scoped + "/meta", owner), fileContext(file.id));
+    assert.equal((await metaResponse.arrayBuffer()).byteLength, 4);
+    const edit = request(scoped + "/meta", owner, { method: "PUT", contentType: "application/octet-stream", body: new Uint8Array(4) });
+    edit.headers.set("If-Unmodified-Since", date);
+    assert.equal((await updateMetadata(edit, fileContext(file.id))).status, 200);
+    const trash = request(scoped + "/meta", owner, { method: "DELETE", contentType: "application/json",
+      body: JSON.stringify({ expectedMetaName: file.name, expectedModifiedTime: date }) });
+    assert.equal((await trashMetadata(trash, fileContext(file.id))).status, 200);
+    assert.equal((await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), context)).status, 303);
+    console.log("PASS OneDrive OAuth, folder isolation, resumable transfers, recovery, metadata edits, recycle bin and disconnect");
+  } finally {
+    globalThis.fetch = previous;
+  }
+}
+
 async function testAzure(owner, outsider) {
   const { BlobClient, BlobServiceClient, BlockBlobClient, ContainerClient } = await import("@azure/storage-blob");
   const { POST: startAzure } = await import("../app/api/sources/connect/azure/route.ts");
@@ -1360,6 +1529,7 @@ try {
   assert.equal((await openRead()).status, 404);
   console.log("PASS identity-only login, manual Drive OAuth, state ownership/replay, encrypted grants, source isolation, direct upload setup and cleanup, scoped download authorization, reconnect, and disconnect");
 
+  await testOneDrive(owner, outsider);
   await testS3Pilot(owner, outsider);
   await testGcs(owner, outsider);
   await testAzure(owner, outsider);

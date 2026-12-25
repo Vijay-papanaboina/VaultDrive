@@ -15,6 +15,8 @@ import {
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
 import { cancelGcsUpload, directGcsUpload, validateGcsUploadUrl } from "@/lib/direct-gcs-upload";
+import { directOneDriveUpload, ONE_DRIVE_CHUNK_BYTES } from "@/lib/direct-onedrive-upload";
+import { oneDriveUrl } from "@/lib/onedrive-url";
 import { directAzureBlockUpload } from "@/lib/direct-azure-upload";
 import { storageApiPath } from "@/lib/storage-paths";
 import {
@@ -62,7 +64,7 @@ interface UploadSessionBase {
 }
 
 interface ResumableUploadSession extends UploadSessionBase {
-  transport: "drive" | "gcs";
+  transport: "drive" | "gcs" | "onedrive";
   sessionUrl: string;
   // Absent means a session made by an older client, whose payload still needs
   // the server-side .uploading -> final-name transition.
@@ -81,7 +83,7 @@ function isBlockUpload(state: UploadSession): state is BlockUploadSession {
   return state.transport === "s3" || state.transport === "azure";
 }
 
-type RemoteUploadTarget = { sourceId: string; metaFileId: string; payloadFileId?: string; gcsSessionUrl?: string };
+type RemoteUploadTarget = { sourceId: string; metaFileId: string; payloadFileId?: string; gcsSessionUrl?: string; oneDriveSessionUrl?: string };
 
 interface NewUpload {
   folderId: string;
@@ -211,13 +213,14 @@ class BlockUploadHttpError extends Error {
 }
 
 async function uploadEncryptedMeta(
-  sessionUrl: string, encryptedMeta: Uint8Array, signal: AbortSignal, gcs = false,
+  sessionUrl: string, encryptedMeta: Uint8Array, signal: AbortSignal, transport: ResumableUploadSession["transport"],
 ): Promise<void> {
-  const send = gcs ? directGcsUpload : directResumableUpload;
-  const provider = gcs ? "Cloud Storage" : "Google Drive";
+  const send = transport === "onedrive" ? directOneDriveUpload : transport === "gcs" ? directGcsUpload : directResumableUpload;
+  const provider = transport === "onedrive" ? "OneDrive" : transport === "gcs" ? "Cloud Storage" : "Google Drive";
+  const chunkSize = transport === "onedrive" ? ONE_DRIVE_CHUNK_BYTES : DRIVE_UPLOAD_CHUNK_BYTES;
   let offset = 0;
   while (offset < encryptedMeta.byteLength) {
-    const endExclusive = Math.min(offset + DRIVE_UPLOAD_CHUNK_BYTES, encryptedMeta.byteLength);
+    const endExclusive = Math.min(offset + chunkSize, encryptedMeta.byteLength);
     const finalChunk = endExclusive === encryptedMeta.byteLength;
     const response = await send(
       sessionUrl,
@@ -328,6 +331,11 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
 
     const cleanup = (async () => {
       if (target.gcsSessionUrl) await cancelGcsUpload(target.gcsSessionUrl, controller.signal);
+      if (target.oneDriveSessionUrl) {
+        await fetch(oneDriveUrl(target.oneDriveSessionUrl, "upload"), {
+          method: "DELETE", signal: controller.signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+        }).catch(() => undefined);
+      }
       const response = await fetch(storageApiPath(target.sourceId, "upload/cleanup"), {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
@@ -380,8 +388,8 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         sessionsRef.current[id] = state;
       };
 
-      const send = state.transport === "gcs" ? directGcsUpload : directResumableUpload;
-      const resumableProvider = state.transport === "gcs" ? "Cloud Storage" : "Google Drive";
+      const send = state.transport === "onedrive" ? directOneDriveUpload : state.transport === "gcs" ? directGcsUpload : directResumableUpload;
+      const resumableProvider = state.transport === "onedrive" ? "OneDrive" : state.transport === "gcs" ? "Cloud Storage" : "Google Drive";
       const queryResumableStatus = async () => {
         if (isBlockUpload(state)) throw new UploadProtocolError("Resumable upload state is invalid.");
         const response = await send(
@@ -392,6 +400,17 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         );
         acceptReplacementSessionUrl(response);
         ensureCurrent();
+        if (state.transport === "onedrive" && response.status === 404) {
+          // OneDrive closes the session immediately after accepting the final fragment.
+          const status = await fetch(storageApiPath(state.sourceId, "upload/status"), {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ metaFileId: state.metaFileId }), signal: requestSignal,
+          });
+          if (!status.ok || (await status.json()).offset !== state.encryptedSize) {
+            throw new UploadProtocolError("The OneDrive upload session expired. Restart the upload.");
+          }
+          return { complete: true, offset: state.encryptedSize };
+        }
         if (response.ok) return { complete: true, offset: state.encryptedSize };
         if (response.status !== 308) throw new Error(`${resumableProvider} rejected the upload status check (HTTP ${response.status}).`);
         const offset = parseReceivedOffset(response, true);
@@ -491,7 +510,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         updateItem(id, { stage: "encrypting", bytesUploaded: offset, error: undefined });
 
         if (!status.complete) {
-          const chunkSize = isBlockUpload(state) ? state.partSize : DRIVE_UPLOAD_CHUNK_BYTES;
+          const chunkSize = isBlockUpload(state) ? state.partSize : state.transport === "onedrive" ? ONE_DRIVE_CHUNK_BYTES : DRIVE_UPLOAD_CHUNK_BYTES;
           const encrypted = createResumableEncryptedPayloadStream(file, payloadName, context, offset);
           const encryptedReader = encrypted.getReader();
           reader = encryptedReader;
@@ -603,7 +622,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         const target = remoteTargetsRef.current.get(id);
         if (target) delete target.gcsSessionUrl;
       }
-      if (isBlockUpload(state) || state.transport === "gcs") {
+      if (isBlockUpload(state) || state.transport === "gcs" || state.transport === "onedrive") {
         updateItem(id, { stage: "finalizing", bytesUploaded: offset, error: undefined });
         await finalizeCloudPayload(state.sourceId, state.metaFileId, state.payloadFileId, requestSignal);
         ensureCurrent();
@@ -724,10 +743,12 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       } else {
         const gcs = provider === "gcs";
         if (typeof meta.sessionUrl !== "string") throw new Error("Invalid metadata upload session.");
-        const sessionUrl = gcs ? validateGcsUploadUrl(meta.sessionUrl) : validateDriveUploadSessionUrl(meta.sessionUrl);
+        const sessionUrl = provider === "onedrive" ? oneDriveUrl(meta.sessionUrl, "upload") : gcs ? validateGcsUploadUrl(meta.sessionUrl) : validateDriveUploadSessionUrl(meta.sessionUrl);
         if (gcs) remoteTarget.gcsSessionUrl = sessionUrl;
-        await uploadEncryptedMeta(sessionUrl, encryptedMeta, setupController.signal, gcs);
+        if (provider === "onedrive") remoteTarget.oneDriveSessionUrl = sessionUrl;
+        await uploadEncryptedMeta(sessionUrl, encryptedMeta, setupController.signal, provider === "onedrive" ? "onedrive" : gcs ? "gcs" : "drive");
         delete remoteTarget.gcsSessionUrl;
+        delete remoteTarget.oneDriveSessionUrl;
       }
       ensureCurrent();
 
@@ -758,6 +779,9 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
       createdPayloadFileId = session.payloadFileId;
       remoteTarget.payloadFileId = createdPayloadFileId;
+      if (provider === "onedrive" && typeof session.sessionUrl === "string") {
+        remoteTarget.oneDriveSessionUrl = oneDriveUrl(session.sessionUrl, "upload");
+      }
       if (provider === "gcs" && typeof session.sessionUrl === "string") {
         remoteTarget.gcsSessionUrl = validateGcsUploadUrl(session.sessionUrl);
       }
@@ -783,8 +807,8 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         if (typeof session.sessionUrl !== "string") throw new Error("Invalid payload upload session.");
         state = {
           id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor,
-          transport: provider === "gcs" ? "gcs" : "drive",
-          sessionUrl: remoteTarget.gcsSessionUrl ?? validateDriveUploadSessionUrl(session.sessionUrl),
+          transport: provider === "onedrive" ? "onedrive" : provider === "gcs" ? "gcs" : "drive",
+          sessionUrl: provider === "onedrive" ? oneDriveUrl(session.sessionUrl, "upload") : remoteTarget.gcsSessionUrl ?? validateDriveUploadSessionUrl(session.sessionUrl),
           metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
           context: sealedContext,
           finalizationRequired: typeof session.finalizationRequired === "boolean" ? session.finalizationRequired : undefined,

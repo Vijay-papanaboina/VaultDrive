@@ -1,6 +1,6 @@
 # VaultDrive cloud storage plan
 
-VaultDrive should let a user connect several storage sources, see them on one dashboard, and open any of them in the existing folder browser. The new connectors target **object storage**: Amazon S3 general-purpose buckets, Azure Blob Storage block blobs, and Google Cloud Storage buckets. Google Drive remains a connector for existing vaults. A source points to a specific vault root in one account, bucket, or container. Users can connect multiple sources from the same provider.
+VaultDrive should let a user connect several storage sources, see them on one dashboard, and open any of them in the existing folder browser. The new connectors target **object storage**: Amazon S3 general-purpose buckets, Azure Blob Storage block blobs, and Google Cloud Storage buckets. Google Drive and OneDrive support folder-based vaults. A source points to a specific vault root in one account, bucket, or container. Users can connect multiple sources from the same provider.
 
 **Recommended first release:** make sign-in independent of storage, add manual Google Drive connection, and extract the common storage contract. Ship S3 as the first new connector, then implement GCS and Azure Blob against the same contract. Use temporary workload credentials on the server and narrowly scoped transfer URLs or upload sessions in the browser. Keep passphrase derivation, file encryption, and file decryption in the browser.
 
@@ -9,6 +9,10 @@ VaultDrive should let a user connect several storage sources, see them on one da
 Sources now opens after identity-only sign-in. Users connect Drive through separate consent and select a My Drive root. Source-scoped API routes resolve the signed-in user's connection and dispatch to the [storage connector](../../lib/storage/server/connector.ts). Download and preview use [one encrypted read entry point](../../lib/storage-read.ts). Upload control, metadata, and folder operations share the same source routes. The browser uses the Drive transport for Range GETs and resumable PUTs.
 
 [Setup](../../README.md#getting-started) covers the shared Google OAuth client, Drive callback, and credential key. Apply the storage migrations in order to a disposable database, then run `VAULTDRIVE_STORAGE_TEST_DATABASE_URL=<test-database-url> node tools/test-storage-connections.mjs` with Node.js 22.18 or later. The suite uses PostgreSQL with mocked Google and AWS API responses.
+
+## OneDrive
+
+Follow the [Microsoft app setup](../../README.md#onedrive). The OneDrive connector checks parent folders against the selected root and skips shared shortcuts. The browser downloads encrypted ranges from temporary URLs and sends sequential 10 MiB fragments to Microsoft upload sessions. The server verifies sizes and publishes the payload before its metadata. Migration 006 tracks pending pairs and allows finalization to resume after an interrupted rename.
 
 ## Original Drive coupling
 

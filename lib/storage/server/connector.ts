@@ -10,11 +10,11 @@ export interface StorageConnector {
   trash(entryId: string, expected: { expectedMetaName: string; expectedModifiedTime: string }): Promise<{ metaFileId: string; payloadFileId: string }>;
   openRead(entryId: string, signal: AbortSignal): Promise<DirectPayloadSession>;
   beginMetadataUpload(folderId: string, size: number, origin: string, opaqueId?: string, checksum?: string): Promise<{
-    metaFile: { id: string }; opaqueId: string; sessionUrl: string; transport?: "s3" | "gcs" | "azure"; bucketOwner?: string;
+    metaFile: { id: string }; opaqueId: string; sessionUrl: string; transport?: "s3" | "gcs" | "azure" | "onedrive"; bucketOwner?: string;
   }>;
   completeMetadataUpload(entryId: string): Promise<{ id: string }>;
   beginPayloadUpload(entryId: string, size: number, origin: string): Promise<
-    { transport?: "gcs"; payloadFileId: string; sessionUrl: string; finalizationRequired?: boolean } |
+    { transport?: "gcs" | "onedrive"; payloadFileId: string; sessionUrl: string; finalizationRequired?: boolean } |
     { transport: "s3" | "azure"; payloadFileId: string; partSize: number; finalizationRequired: true }
   >;
   uploadPart?(entryId: string, partNumber: number, checksum?: string): Promise<{ url: string; bucketOwner?: string }>;

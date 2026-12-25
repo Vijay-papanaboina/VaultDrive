@@ -239,14 +239,14 @@ export function DriveHeader() {
               Download selected files
             </DialogTitle>
             <DialogDescription className="text-muted-foreground text-xs">
-              {source.readOnly
+              {source.provider !== "google-drive"
                 ? "Decrypt and save the original files in your browser."
                 : "Choose whether to export the encrypted file list or decrypt and save the original files in your browser."}
             </DialogDescription>
           </DialogHeader>
 
           <div className="mt-3 grid gap-3">
-            {!source.readOnly && (
+            {source.provider === "google-drive" && (
               <button
                 type="button"
                 onClick={handleExport}
@@ -314,7 +314,7 @@ export function DriveHeader() {
       </Dialog>
 
       {/* Rclone Command helper Dialog */}
-      {!source.readOnly && (
+      {source.provider === "google-drive" && (
       <Dialog open={isExportModalOpen} onOpenChange={setIsExportModalOpen}>
         <DialogContent className="max-w-md border-white/10 bg-[#0f0f13]/95 text-foreground backdrop-blur-2xl">
           <DialogHeader>

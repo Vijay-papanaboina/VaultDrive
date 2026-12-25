@@ -7,7 +7,7 @@ export class RequestBodyTooLargeError extends Error {
 
 /** Read a request body while enforcing a hard byte limit, including chunked bodies. */
 export async function readBoundedRequestBody(
-  request: Request,
+  request: Pick<Request, "body" | "headers">,
   maxBytes: number
 ): Promise<Uint8Array> {
   const contentLength = request.headers.get("content-length");

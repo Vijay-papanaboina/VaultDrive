@@ -24,6 +24,7 @@ import {
 
 type ProviderAvailability = {
   googleDrive: boolean;
+  onedrive: boolean;
   s3: boolean;
   gcs: boolean;
   azure: boolean;
@@ -35,6 +36,12 @@ const providerOptions = [
     name: "Google Drive",
     description: "Connect a Google account and choose a Drive folder.",
     availabilityKey: "googleDrive",
+  },
+  {
+    id: "onedrive",
+    name: "OneDrive",
+    description: "Connect a Microsoft account and choose a OneDrive folder.",
+    availabilityKey: "onedrive",
   },
   {
     id: "s3",
@@ -67,7 +74,7 @@ export function ConnectStoragePicker({ providers }: { providers: ProviderAvailab
           </Button>
         }
       />
-      <DialogContent className="max-w-lg border-white/10 bg-background/95 backdrop-blur-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto max-w-lg border-white/10 bg-background/95 backdrop-blur-xl">
         <DialogHeader>
           <DialogTitle>Connect storage</DialogTitle>
           <DialogDescription>
