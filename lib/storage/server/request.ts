@@ -33,6 +33,7 @@ export async function storageConnector(request: Request, sourceId: string): Prom
   if (!source) throw new StorageError("Storage source not found.", 404);
   switch (source.provider) {
     case "google-drive": return googleDriveConnector(source);
+    case "dropbox": return (await import("./dropbox-connector")).dropboxConnector(source);
     case "onedrive": return (await import("./onedrive-connector")).oneDriveConnector(source);
     case "s3": {
       const [{ getS3Settings }, { s3Connector }] = await Promise.all([

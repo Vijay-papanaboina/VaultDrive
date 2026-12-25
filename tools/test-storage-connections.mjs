@@ -165,6 +165,230 @@ function request(location, actor, { method = "GET", body, contentType, origin: s
   return new Request(new URL(location, origin), { method, body, headers });
 }
 
+async function testDropbox(owner, outsider) {
+  const { POST: connect } = await import("../app/api/sources/connect/dropbox/route.ts");
+  const { GET: confirm } = await import("../app/api/sources/connect/dropbox/callback/route.ts");
+  const { directDropboxUpload, dropboxUploadUrl } = await import("../lib/dropbox-upload.ts");
+  const { DROPBOX_CHUNK_BYTES, dropboxDownloadUrl } = await import("../lib/dropbox-transfer.ts");
+  const { createDirectPayloadSource } = await import("../lib/direct-payload-source.ts");
+  const previous = globalThis.fetch;
+  process.env.STORAGE_DROPBOX_ID = "fixture-app";
+  process.env.STORAGE_DROPBOX_SECRET = "fixture-secret";
+  const files = new Map();
+  const sessions = new Map();
+  const date = "2026-01-01T00:00:00Z";
+  const add = (id, path, size) => {
+    const item = { id: "id:" + id, name: path.split("/").at(-1), path_lower: path,
+      ...(size === undefined ? { ".tag": "folder" } : { ".tag": "file", size, rev: randomUUID(), server_modified: date }) };
+    files.set(item.id, item);
+    return item;
+  };
+  add("vault", "/vault");
+  add("child", "/vault/child");
+  add("outside", "/vault-other");
+  add("foreign", "/vault-other/99.meta", 4);
+  add("other", "/vault/report.docx.meta", 4);
+  const lookup = path => [...files.values()].find(item => item.id === path || item.path_lower === path || "rev:" + item.rev === path);
+  const missing = () => Response.json({ error: { ".tag": "path", path: { ".tag": "not_found" } } }, { status: 409 });
+  let challenge;
+  let lostReply = false;
+  let failPublish = false;
+  let sourceId;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input, origin);
+    const headers = new Headers(init.headers);
+    if (url.origin === origin) {
+      const chunk = request(url, owner, { method: "POST", body: init.body, contentType: headers.get("Content-Type") });
+      chunk.headers.set("Content-Range", headers.get("Content-Range"));
+      return upload(chunk, { params: Promise.resolve({ sourceId, action: "chunk" }) });
+    }
+    if (url.pathname === "/oauth2/token") {
+      const token = { token_type: "bearer", expires_in: 14400, access_token: "dropbox-access" };
+      if (init.body.get("grant_type") === "refresh_token") {
+        assert.equal(init.body.get("refresh_token"), "dropbox-refresh");
+        return Response.json(token);
+      }
+      assert.equal(createHash("sha256").update(init.body.get("code_verifier")).digest("base64url"), challenge);
+      return Response.json({ ...token, account_id: "dbid:fixture", refresh_token: "dropbox-refresh",
+        scope: "files.metadata.read files.content.read files.content.write" });
+    }
+    if (url.hostname === "uc123.dl.dropboxusercontent.com") {
+      assert.equal(headers.has("Authorization"), false);
+      assert.equal(headers.get("Range"), "bytes=0-3");
+      return new Response(new Uint8Array(4), { status: 206, headers: { "Content-Length": "4" } });
+    }
+    assert.ok(["api.dropboxapi.com", "content.dropboxapi.com"].includes(url.hostname));
+    assert.equal(headers.get("Authorization"), "Bearer dropbox-access");
+    const arg = JSON.parse(headers.get("Dropbox-API-Arg") ?? init.body);
+    const endpoint = url.pathname.slice("/2/files/".length);
+    const item = lookup(arg.path);
+    if (endpoint === "get_metadata") return item ? Response.json(item) : missing();
+    if (endpoint === "list_folder") return Response.json({ entries: [], has_more: true, cursor: arg.path });
+    if (endpoint === "list_folder/continue") return Response.json({ entries: [...files.values()].filter(
+      x => x.path_lower.slice(0, x.path_lower.lastIndexOf("/")) === arg.cursor), has_more: false });
+    if (endpoint === "upload_session/start") {
+      const id = randomUUID();
+      sessions.set(id, 0);
+      return Response.json({ session_id: id });
+    }
+    if (endpoint === "upload_session/append_v2") {
+      const { offset, session_id } = arg.cursor;
+      const actual = sessions.get(session_id);
+      if (offset !== actual) return Response.json({ error: { ".tag": "incorrect_offset", incorrect_offset: { correct_offset: actual } } }, { status: 409 });
+      sessions.set(session_id, actual + init.body.byteLength);
+      if (lostReply) {
+        lostReply = false;
+        throw new TypeError("Connection lost");
+      }
+      return Response.json(null);
+    }
+    if (endpoint === "upload_session/finish") {
+      const size = sessions.get(arg.cursor.session_id);
+      assert.equal(size, arg.cursor.offset);
+      assert.equal(arg.commit.mode, "add");
+      assert.equal(arg.commit.autorename, false);
+      assert.equal(lookup(arg.commit.path), undefined);
+      return Response.json(add(randomUUID(), arg.commit.path, size));
+    }
+    if (endpoint === "move_v2") {
+      if (failPublish && arg.to_path.endsWith(".meta")) return new Response(null, { status: 503 });
+      const file = lookup(arg.from_path);
+      file.name = arg.to_path.split("/").at(-1);
+      file.path_lower = arg.to_path;
+      return Response.json({ metadata: file });
+    }
+    if (endpoint === "get_temporary_link") return Response.json({ metadata: item, link: "https://uc123.dl.dropboxusercontent.com/cd/0/get/fixture" });
+    if (endpoint === "download" && headers.has("Range")) {
+      assert.equal(headers.get("Range"), "bytes=0-3");
+      return new Response(new Uint8Array(4), { status: 206, headers: { "Content-Range": "bytes 0-3/" + item.size } });
+    }
+    if (endpoint === "download") return new Response(new Uint8Array(item.size));
+    if (endpoint === "upload") {
+      assert.equal(arg.mode.update, item.rev);
+      item.rev = randomUUID();
+      return Response.json(item);
+    }
+    if (endpoint === "delete_v2") {
+      assert.equal(arg.parent_rev, item.rev);
+      files.delete(item.id);
+      return Response.json({ metadata: item });
+    }
+    throw new Error("Unexpected Dropbox API call");
+  };
+  try {
+    const authUrl = new URL((await connect(request("/api/sources/connect/dropbox", owner, { method: "POST" }))).headers.get("location"));
+    assert.equal(authUrl.searchParams.get("token_access_type"), "offline");
+    challenge = authUrl.searchParams.get("code_challenge");
+    const callbackPath = "/api/sources/connect/dropbox/callback?code=fixture&state=" + authUrl.searchParams.get("state");
+    assert.match((await confirm(request(callbackPath, outsider))).headers.get("location"), /invalid-request/);
+    const result = await confirm(request(callbackPath, owner));
+    sourceId = new URL(result.headers.get("location")).pathname.split("/")[2];
+    assert.match((await confirm(request(callbackPath, owner))).headers.get("location"), /invalid-request/);
+    const pending = await getOwnedSource(owner.user.id, sourceId);
+    assert.equal(pending.provider, "dropbox");
+    assert.ok(!pending.credential.includes("dropbox-refresh"));
+    const scoped = "/api/sources/" + sourceId;
+    const context = { params: Promise.resolve({ sourceId }) };
+    const post = { method: "POST", contentType: "application/x-www-form-urlencoded", body: "folderId=vault" };
+    assert.equal((await activate(request(scoped + "/root", owner, post), context)).status, 303);
+    assert.equal((await folders(request(scoped + "/folders", outsider), context)).status, 404);
+    assert.equal((await folders(request(scoped + "/folders?parentId=outside", owner), context)).status, 404);
+    assert.equal((await (await folders(request(scoped + "/folders", owner), context)).json()).folders[0].id, "child");
+    const fileContext = fileId => ({ params: Promise.resolve({ sourceId, fileId }) });
+    for (const id of ["foreign", "other"]) {
+      assert.equal((await metadata(request(scoped + "/meta", owner), fileContext(id))).status, 404);
+    }
+    const control = (action, body, actor = owner) => upload(request(scoped + "/upload/" + action, actor, {
+      method: "POST", contentType: "application/json", body: JSON.stringify(body),
+    }), { params: Promise.resolve({ sourceId, action }) });
+    const begin = () => control("meta", { folderId: "root", encryptedMetaSize: 4, opaqueId: "123" });
+    const meta = await (await begin()).json();
+    const metaFileId = meta.metaFile.id;
+    assert.equal((await begin()).status, 409);
+    assert.equal((await control("meta-complete", { metaFileId }, outsider)).status, 404);
+    const signal = AbortSignal.timeout(30_000);
+    assert.throws(() => dropboxUploadUrl("https://example.com", sourceId, metaFileId, "meta"));
+    assert.throws(() => dropboxDownloadUrl("https://dl.dropboxusercontent.com.example.com/fixture"));
+    assert.equal((await directDropboxUpload(meta.sessionUrl, "bytes 0-3/4", new ArrayBuffer(4), signal)).status, 200);
+    assert.equal((await control("meta-complete", { metaFileId })).status, 200);
+    const size = DROPBOX_CHUNK_BYTES + 4;
+    const session = await (await control("session", { metaFileId, encryptedSize: size })).json();
+    const chunk = () => directDropboxUpload(session.sessionUrl, "bytes 0-" + (size - 5) + "/" + size, new ArrayBuffer(size - 4), signal);
+    lostReply = true;
+    assert.equal((await chunk()).status, 500);
+    assert.equal((await chunk()).status, 308);
+    const status = await directDropboxUpload(session.sessionUrl, "bytes */" + size, undefined, signal);
+    assert.equal(status.headers.get("Range"), "bytes=0-" + (size - 5));
+    assert.equal((await directDropboxUpload(session.sessionUrl, "bytes " + (size - 4) + "-" + (size - 1) + "/" + size, new ArrayBuffer(4), signal)).status, 200);
+    const complete = () => control("complete", { metaFileId, payloadFileId: session.payloadFileId });
+    failPublish = true;
+    assert.equal((await complete()).status, 502);
+    assert.deepEqual((await (await metadataList(request(scoped + "/meta", owner), context)).json()).files, []);
+    failPublish = false;
+    const { file } = await (await complete()).json();
+    assert.equal(file.name, "123.meta");
+    assert.equal((await complete()).status, 200);
+    const read = await payload(request(scoped + "/payload", owner, { method: "POST" }), { params: Promise.resolve({ sourceId, metaFileId: file.id }) });
+    const link = await read.json();
+    assert.equal(link.transport, "dropbox");
+    assert.equal(link.accessToken, undefined);
+    const source = createDirectPayloadSource(file.id, {
+      sessionUrl: scoped + "/payload/" + file.id,
+      fetchImpl: (input, init) => String(input).startsWith("/api/") ? Response.json(link) : fetch(input, init),
+    });
+    assert.equal((await source.fetch({ start: 0, end: 3 })).status, 206);
+    source.close();
+    const fallback = createDirectPayloadSource(file.id, {
+      sessionUrl: scoped + "/payload/" + file.id,
+      fetchImpl: (input, init) => {
+        if (!String(input).startsWith("/api/")) throw new TypeError("Blocked by CORS");
+        const req = request(input, owner, { method: "POST" });
+        for (const [key, value] of new Headers(init.headers)) req.headers.set(key, value);
+        return payload(req, { params: Promise.resolve({ sourceId, metaFileId: file.id }) });
+      },
+    });
+    assert.equal((await fallback.fetch({ start: 0, end: 3 })).status, 206);
+    lookup("/vault/123").rev = randomUUID();
+    await assert.rejects(fallback.fetch({ start: 0, end: 3 }), /HTTP 409/);
+    fallback.close();
+    assert.equal((await metadata(request(scoped + "/meta", owner), fileContext(file.id))).status, 200);
+    const edit = () => {
+      const req = request(scoped + "/meta", owner, { method: "PUT", contentType: "application/octet-stream", body: new Uint8Array(4) });
+      req.headers.set("If-Unmodified-Since", date);
+      req.headers.set("X-VaultDrive-Revision", file.revision);
+      return updateMetadata(req, fileContext(file.id));
+    };
+    const saved = await edit();
+    assert.equal(saved.status, 200);
+    const updated = (await saved.json()).file;
+    assert.equal(updated.modifiedTime, file.modifiedTime);
+    assert.notEqual(updated.revision, file.revision);
+    assert.equal((await edit()).status, 409);
+    const trash = revision => trashMetadata(request(scoped + "/meta", owner, { method: "DELETE", contentType: "application/json",
+      body: JSON.stringify({ expectedMetaName: file.name, expectedModifiedTime: date, expectedRevision: revision }) }), fileContext(file.id));
+    assert.equal((await trash(file.revision)).status, 409);
+    assert.ok(lookup("/vault/123"));
+    assert.equal((await trash(updated.revision)).status, 200);
+    assert.equal(lookup("/vault/123"), undefined);
+    const abandoned = await (await begin()).json();
+    await directDropboxUpload(abandoned.sessionUrl, "bytes 0-3/4", new ArrayBuffer(4), signal);
+    assert.equal((await control("meta-complete", { metaFileId: abandoned.metaFile.id })).status, 200);
+    const staged = "/vault/vaultdrive-" + abandoned.metaFile.id + "-meta.uploading";
+    assert.ok(lookup(staged));
+    await database.query("UPDATE storage_dropbox_uploads SET created_at = now() - interval '8 days' WHERE id = $1", [abandoned.metaFile.id]);
+    const cancel = await (await begin()).json();
+    assert.notEqual(cancel.metaFile.id, abandoned.metaFile.id);
+    assert.equal(lookup(staged), undefined);
+    assert.equal((await control("meta-complete", { metaFileId: abandoned.metaFile.id })).status, 409);
+    assert.equal((await cleanup(request(scoped + "/upload/cleanup", owner, { method: "DELETE", contentType: "application/json",
+      body: JSON.stringify({ metaFileId: cancel.metaFile.id }) }), { params: Promise.resolve({ sourceId, action: "cleanup" }) })).status, 204);
+    assert.equal((await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), context)).status, 303);
+    console.log("PASS Dropbox PKCE, source isolation, pagination, encrypted chunk recovery, publication, reads, revision checks, expiry and cancellation");
+  } finally {
+    globalThis.fetch = previous;
+  }
+}
+
 async function testOneDrive(owner, outsider) {
   const { POST: connect } = await import("../app/api/sources/connect/onedrive/route.ts");
   const { GET: confirm } = await import("../app/api/sources/connect/onedrive/callback/route.ts");
@@ -1529,6 +1753,7 @@ try {
   assert.equal((await openRead()).status, 404);
   console.log("PASS identity-only login, manual Drive OAuth, state ownership/replay, encrypted grants, source isolation, direct upload setup and cleanup, scoped download authorization, reconnect, and disconnect");
 
+  await testDropbox(owner, outsider);
   await testOneDrive(owner, outsider);
   await testS3Pilot(owner, outsider);
   await testGcs(owner, outsider);

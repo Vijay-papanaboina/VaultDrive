@@ -223,7 +223,10 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
 
         setDeletingMetaFileId(metaFileId);
         try {
-          await trashMetaFile(target.sourceId ?? sourceId, metaFileId, target.driveFile.name, target.driveFile.modifiedTime, controller.signal);
+          await trashMetaFile(
+            target.sourceId ?? sourceId, metaFileId, target.driveFile.name,
+            target.driveFile.modifiedTime, controller.signal, target.driveFile.revision,
+          );
         } catch (error) {
           if (generation !== generationRef.current || controller.signal.aborted) break;
           failuresForBatch.push({ target, message: errorMessage(error, "Could not move this file pair to Trash.") });
@@ -299,7 +302,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
               {bulk ? `Move ${targets.length} ${targets.length === 1 ? "remaining file pair" : "remaining file pairs"} to Trash?` : "Move file pair to Trash?"}
             </DialogTitle>
             <DialogDescription className="text-muted-foreground text-xs leading-normal">
-              {bulk ? `For each pair, both the encrypted .meta file and its paired payload will move to ${provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.` : `Both the encrypted metadata and its paired original will move to ${provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.`}
+              {bulk ? `For each pair, both the encrypted .meta file and its paired payload will move to ${provider === "dropbox" ? "Dropbox deleted files" : provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.` : `Both the encrypted metadata and its paired original will move to ${provider === "dropbox" ? "Dropbox deleted files" : provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.`}
             </DialogDescription>
           </DialogHeader>
 

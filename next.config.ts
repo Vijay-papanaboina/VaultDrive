@@ -10,9 +10,9 @@ const dryRunPolicy = [
   "media-src 'self' blob:",
   "worker-src 'self' blob:",
   "frame-src 'self'",
-  "connect-src 'self' blob: https://www.googleapis.com https://*.googleusercontent.com https://storage.googleapis.com https://*.amazonaws.com https://*.blob.core.windows.net https://*.files.1drv.com https://*.up.1drv.com https://*.sharepoint.com",
+  "connect-src 'self' blob: https://www.googleapis.com https://*.googleusercontent.com https://storage.googleapis.com https://*.amazonaws.com https://*.blob.core.windows.net https://*.files.1drv.com https://*.up.1drv.com https://*.sharepoint.com https://*.dropboxusercontent.com",
   "base-uri 'self'",
-  "form-action 'self' https://accounts.google.com https://login.microsoftonline.com",
+  "form-action 'self' https://accounts.google.com https://login.microsoftonline.com https://www.dropbox.com",
   "object-src 'none'",
 ].join("; ");
 

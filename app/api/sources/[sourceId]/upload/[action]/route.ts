@@ -1,3 +1,5 @@
+import { DROPBOX_CHUNK_BYTES } from "@/lib/dropbox-transfer";
+import { readBoundedRequestBody } from "@/lib/bounded-request-body";
 import { MAX_ENCRYPTED_METADATA_BYTES } from "@/lib/metadata-limits";
 import { readStorageJson } from "@/lib/storage/server/body";
 import { StorageError } from "@/lib/storage/server/error";
@@ -35,6 +37,23 @@ export async function POST(request: Request, { params }: Context) {
     assertSameOrigin(request);
     const { sourceId, action } = await params;
     const connector = await storageConnector(request, sourceId);
+    if (action === "chunk" && connector.uploadChunk) {
+      const query = new URL(request.url).searchParams;
+      const id = uploadId(query.get("id"));
+      const kind = query.get("kind");
+      if (kind !== "meta" && kind !== "payload") throw new StorageError("Invalid upload stage.", 400);
+      if (request.headers.get("content-type") !== "application/octet-stream") throw new StorageError("Send encrypted bytes.", 415);
+      const range = /^bytes (?:\*|(\d+)-(\d+))\/(\d+)$/.exec(request.headers.get("content-range") ?? "");
+      if (!range) throw new StorageError("Invalid chunk range.", 400);
+      const total = uploadSize(Number(range[3]));
+      const offset = range[1] === undefined ? null : Number(range[1]);
+      const bytes = await readBoundedRequestBody(request, DROPBOX_CHUNK_BYTES);
+      if (offset === null ? bytes.length !== 0 : !Number.isSafeInteger(offset) || !bytes.length ||
+        offset + bytes.length - 1 !== Number(range[2]) || offset + bytes.length > total) {
+        throw new StorageError("Invalid chunk length.", 400);
+      }
+      return Response.json({ offset: await connector.uploadChunk(id, kind, total, offset, bytes, request.signal) }, { headers: NO_STORE });
+    }
     const data = await readStorageJson(request, 8192);
     if (action === "meta") {
       if (data.opaqueId !== undefined && (typeof data.opaqueId !== "string" || !/^\d{1,32}$/.test(data.opaqueId))) {

@@ -26,7 +26,10 @@ export async function PUT(request: Request, { params }: Context) {
     if (contentType !== "application/octet-stream") throw new StorageError("Send encrypted metadata as application/octet-stream.", 415);
     const content = await readBoundedRequestBody(request, MAX_ENCRYPTED_METADATA_BYTES);
     if (!content.byteLength) throw new StorageError("Encrypted metadata is empty.", 400);
-    const file = await connector.updateMetadata(fileId, content, request.headers.get("if-unmodified-since") ?? undefined);
+    const file = await connector.updateMetadata(
+      fileId, content, request.headers.get("if-unmodified-since") ?? undefined,
+      request.headers.get("x-vaultdrive-revision") ?? undefined,
+    );
     return Response.json({ file }, { headers: NO_STORE });
   } catch (error) {
     return storageErrorResponse(error);
@@ -39,14 +42,17 @@ export async function DELETE(request: Request, { params }: Context) {
     const { sourceId, fileId } = await params;
     const connector = await storageConnector(request, sourceId);
     const data = await readStorageJson(request, 4096);
-    const { expectedMetaName, expectedModifiedTime } = data;
+    const { expectedMetaName, expectedModifiedTime, expectedRevision } = data;
+    if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || expectedRevision.length > 1024)) {
+      throw new StorageError("Invalid metadata revision.", 400);
+    }
     if (Object.hasOwn(data, "payloadFileId") || typeof expectedMetaName !== "string" ||
       expectedMetaName.length < 1 || expectedMetaName.length > 1024 ||
       typeof expectedModifiedTime !== "string" || expectedModifiedTime.length > 64 ||
       !Number.isFinite(Date.parse(expectedModifiedTime))) {
       throw new StorageError("Invalid file deletion request.", 400);
     }
-    return Response.json(await connector.trash(fileId, { expectedMetaName, expectedModifiedTime }), { headers: NO_STORE });
+    return Response.json(await connector.trash(fileId, { expectedMetaName, expectedModifiedTime, expectedRevision }), { headers: NO_STORE });
   } catch (error) {
     return storageErrorResponse(error);
   }

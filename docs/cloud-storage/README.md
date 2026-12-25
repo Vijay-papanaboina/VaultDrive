@@ -1,6 +1,6 @@
 # VaultDrive cloud storage plan
 
-VaultDrive should let a user connect several storage sources, see them on one dashboard, and open any of them in the existing folder browser. The new connectors target **object storage**: Amazon S3 general-purpose buckets, Azure Blob Storage block blobs, and Google Cloud Storage buckets. Google Drive and OneDrive support folder-based vaults. A source points to a specific vault root in one account, bucket, or container. Users can connect multiple sources from the same provider.
+VaultDrive should let a user connect several storage sources, see them on one dashboard, and open any of them in the existing folder browser. The new connectors target **object storage**: Amazon S3 general-purpose buckets, Azure Blob Storage block blobs, and Google Cloud Storage buckets. Google Drive, OneDrive, and Dropbox support folder-based vaults. A source points to a specific vault root in one account, bucket, or container. Users can connect multiple sources from the same provider.
 
 **Recommended first release:** make sign-in independent of storage, add manual Google Drive connection, and extract the common storage contract. Ship S3 as the first new connector, then implement GCS and Azure Blob against the same contract. Use temporary workload credentials on the server and narrowly scoped transfer URLs or upload sessions in the browser. Keep passphrase derivation, file encryption, and file decryption in the browser.
 
@@ -13,6 +13,10 @@ Sources now opens after identity-only sign-in. Users connect Drive through separ
 ## OneDrive
 
 Follow the [Microsoft app setup](../../README.md#onedrive). The OneDrive connector checks parent folders against the selected root and skips shared shortcuts. The browser downloads encrypted ranges from temporary URLs and sends sequential 10 MiB fragments to Microsoft upload sessions. The server verifies sizes and publishes the payload before its metadata. Migration 006 tracks pending pairs and allows finalization to resume after an interrupted rename.
+
+## Dropbox
+
+Follow the [Dropbox app setup](../../README.md#dropbox). Dropbox uses temporary URLs for encrypted reads. The browser sends 4 MiB encrypted fragments through the authenticated upload route. The backend holds the Dropbox token, verifies the selected folder and advances the upload cursor. Migration 007 tracks the encrypted session ID, confirmed byte count and staged file IDs. VaultDrive publishes the payload before its metadata.
 
 ## Original Drive coupling
 

@@ -8,6 +8,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
     assertSameOrigin(request);
     const { sourceId, metaFileId } = await params;
     const connector = await storageConnector(request, sourceId);
+    const revision = request.headers.get("x-vaultdrive-revision");
+    const range = request.headers.get("range");
+    if (connector.relayRead && revision && range) {
+      const result = await connector.relayRead(metaFileId, revision, range, request.signal);
+      for (const [name, value] of Object.entries(NO_STORE)) result.headers.set(name, value);
+      return result;
+    }
     return Response.json(await connector.openRead(metaFileId, request.signal), { headers: NO_STORE });
   } catch (error) {
     if (request.signal.aborted) return new Response(null, { status: 499, headers: NO_STORE });

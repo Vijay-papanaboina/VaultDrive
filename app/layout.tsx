@@ -16,7 +16,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "VaultDrive: Encrypted Cloud Storage Viewer",
   description:
-    "Browse encrypted files from Google Drive, OneDrive, and connected object storage sources. Metadata and requested files are decrypted entirely in your browser.",
+    "Browse encrypted files from Google Drive, OneDrive, Dropbox, and connected object storage sources. Metadata and requested files are decrypted entirely in your browser.",
   keywords: ["encrypted storage", "google drive", "amazon s3", "google cloud storage", "azure blob storage", "privacy"],
 };
 

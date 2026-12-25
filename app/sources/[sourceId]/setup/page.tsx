@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { ArrowLeft, ChevronRight, Folder } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { auth } from "@/lib/auth";
+import { dropboxConnector } from "@/lib/storage/server/dropbox-connector";
 import { oneDriveGraph, encodeId } from "@/lib/storage/server/onedrive-graph";
 import { listFolders } from "@/lib/google-drive";
 import { getOwnedSource } from "@/lib/storage/server/connections";
@@ -19,14 +20,23 @@ export default async function DriveSetupPage({ params, searchParams }: {
   if (!session) redirect("/");
   const { sourceId } = await params;
   const source = await getOwnedSource(session.user.id, sourceId);
-  if (!source || !["google-drive", "onedrive"].includes(source.provider)) redirect("/sources");
+  if (!source || !["google-drive", "onedrive", "dropbox"].includes(source.provider)) redirect("/sources");
   if (source.rootFolderId) redirect(storageBrowsePath(source.id));
   const { folder } = await searchParams;
   const base = `/sources/${source.id}/setup`;
   const microsoft = source.provider === "onedrive";
-  const drive = microsoft ? "OneDrive" : "My Drive";
+  const dropbox = source.provider === "dropbox";
+  const drive = dropbox ? "Dropbox" : microsoft ? "OneDrive" : "My Drive";
   const listing = await (async () => {
     try {
+      if (dropbox) {
+        const connector = dropboxConnector(source);
+        const signal = AbortSignal.timeout(30_000);
+        const path = await connector.breadcrumbs(typeof folder === "string" ? folder : "root", signal);
+        const current = path.at(-1)!;
+        const folders = await connector.listFolders(current.id, signal);
+        return { current, folders, path };
+      }
       if (microsoft) {
         const graph = oneDriveGraph(source);
         const path = await graph.path(typeof folder === "string" ? folder : "root");
@@ -51,9 +61,11 @@ export default async function DriveSetupPage({ params, searchParams }: {
       <Link href="/sources" className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
         <ArrowLeft className="size-4" /> Sources
       </Link>
-      <h1 className="text-2xl font-semibold">Choose a {microsoft ? "OneDrive" : "Drive"} folder</h1>
+      <h1 className="text-2xl font-semibold">Choose a {dropbox ? "Dropbox" : microsoft ? "OneDrive" : "Drive"} folder</h1>
       <p className="mt-2 break-all text-sm text-muted-foreground">{source.label}</p>
-      <p className="mt-2 text-sm text-muted-foreground">{microsoft
+      <p className="mt-2 text-sm text-muted-foreground">{dropbox
+        ? "Dropbox grants VaultDrive access to your files. VaultDrive uses the folder you select and relays encrypted upload chunks through its server."
+        : microsoft
         ? "Microsoft grants VaultDrive read and write access to your OneDrive. VaultDrive browses the folder you select and uses temporary links for transfers."
         : "VaultDrive browses the folder you select. Direct downloads and previews use a short-lived Google token that can read across this Drive account."}</p>
       {listing ? (

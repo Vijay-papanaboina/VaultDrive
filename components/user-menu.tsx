@@ -178,7 +178,7 @@ export function UserMenu() {
             <Shield className="h-3.5 w-3.5" />
             {source.readOnly
               ? source.canUpload ? "Encrypted uploads enabled" : "Read-only storage access"
-              : source.provider === "onedrive" ? "OneDrive access" : "Google Drive access"}
+              : source.provider === "dropbox" ? "Dropbox access" : source.provider === "onedrive" ? "OneDrive access" : "Google Drive access"}
           </DropdownMenuItem>
           <DropdownMenuCheckboxItem
             id="encrypted-preview-disk-cache-toggle"

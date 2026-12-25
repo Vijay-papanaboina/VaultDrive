@@ -49,12 +49,13 @@ export async function trashMetaFile(
   metaFileId: string,
   expectedMetaName: string,
   expectedModifiedTime: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  expectedRevision?: string
 ): Promise<{ metaFileId: string; payloadFileId: string }> {
   const response = await fetch(storageApiPath(sourceId, `meta/${encodeURIComponent(metaFileId)}`), {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ expectedMetaName, expectedModifiedTime }),
+    body: JSON.stringify({ expectedMetaName, expectedModifiedTime, expectedRevision }),
     cache: "no-store",
     signal,
   });
@@ -73,7 +74,8 @@ export async function updateMetaFile(
   sourceId: string,
   fileId: string,
   encryptedBytes: Uint8Array,
-  expectedModifiedTime?: string
+  expectedModifiedTime?: string,
+  expectedRevision?: string
 ): Promise<DriveMetaFile> {
   const headers: HeadersInit = {
     "Content-Type": "application/octet-stream",
@@ -82,10 +84,12 @@ export async function updateMetaFile(
     headers["If-Unmodified-Since"] = expectedModifiedTime;
   }
 
+  if (expectedRevision) headers["X-VaultDrive-Revision"] = expectedRevision;
+
   const res = await fetch(storageApiPath(sourceId, `meta/${encodeURIComponent(fileId)}`), {
     method: "PUT",
     headers,
-    body: encryptedBytes.buffer as ArrayBuffer,
+    body: new Uint8Array(encryptedBytes),
     cache: "no-store",
   });
   if (!res.ok) {

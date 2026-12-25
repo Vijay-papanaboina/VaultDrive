@@ -25,7 +25,7 @@ export function BreadcrumbNav({ path }: BreadcrumbNavProps) {
       </Link>
 
       {path
-        .filter((item, index) => provider === "onedrive" ? index > 0 : provider === "google-drive" ? item.name.toLowerCase() !== "my drive" : item.id !== "root")
+        .filter((item, index) => provider === "onedrive" || provider === "dropbox" ? index > 0 : provider === "google-drive" ? item.name.toLowerCase() !== "my drive" : item.id !== "root")
         .map((item, i, filteredArray) => {
           const isLast = i === filteredArray.length - 1;
           return (

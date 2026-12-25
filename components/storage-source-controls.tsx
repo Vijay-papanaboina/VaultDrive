@@ -25,6 +25,7 @@ import {
 type ProviderAvailability = {
   googleDrive: boolean;
   onedrive: boolean;
+  dropbox: boolean;
   s3: boolean;
   gcs: boolean;
   azure: boolean;
@@ -42,6 +43,12 @@ const providerOptions = [
     name: "OneDrive",
     description: "Connect a Microsoft account and choose a OneDrive folder.",
     availabilityKey: "onedrive",
+  },
+  {
+    id: "dropbox",
+    name: "Dropbox",
+    description: "Connect a Dropbox account and choose a folder.",
+    availabilityKey: "dropbox",
   },
   {
     id: "s3",

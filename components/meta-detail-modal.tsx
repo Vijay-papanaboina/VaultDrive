@@ -283,7 +283,8 @@ function MetaDetailContent({
         sourceId,
         meta.driveFile.id,
         encrypted,
-        meta.driveFile.modifiedTime
+        meta.driveFile.modifiedTime,
+        meta.driveFile.revision
       );
       ensureCurrent();
       const savedThumbnailUrl = thumbnailDirty

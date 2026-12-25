@@ -1,5 +1,6 @@
 "use client";
 
+import { dropboxDownloadUrl } from "@/lib/dropbox-transfer";
 import { oneDriveUrl } from "@/lib/onedrive-url";
 import { azureBlobUrl } from "@/lib/direct-azure-upload";
 
@@ -49,12 +50,12 @@ export interface AzurePayloadSession extends PayloadSession {
   etag: string;
 }
 
-interface OneDriveSession extends PayloadSession {
-  transport: "onedrive";
+interface RevisionSession extends PayloadSession {
+  transport: "onedrive" | "dropbox";
   revision: string;
 }
 
-export type DirectPayloadSession = OneDriveSession | DrivePayloadSession | S3PayloadSession | GcsPayloadSession | AzurePayloadSession;
+export type DirectPayloadSession = RevisionSession | DrivePayloadSession | S3PayloadSession | GcsPayloadSession | AzurePayloadSession;
 
 export interface DirectPayloadSourceOptions {
   signal?: AbortSignal;
@@ -150,15 +151,15 @@ function parseSession(value: unknown): DirectPayloadSession {
     throw new Error("The direct download session is invalid.");
   }
   const session = value as Record<string, unknown>;
-  if (session.transport === "onedrive") {
+  if (session.transport === "onedrive" || session.transport === "dropbox") {
     const { payloadFileId, encryptedSize, expiresAt, revision } = session;
     if (typeof payloadFileId !== "string" || !PAYLOAD_FILE_ID.test(payloadFileId) ||
       typeof encryptedSize !== "number" || !Number.isSafeInteger(encryptedSize) || encryptedSize <= 0 ||
       typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
       typeof revision !== "string" || !revision || revision.length > 1024 || session.partialDownloadAllowed !== true) {
-      throw new Error("Invalid OneDrive download session.");
+      throw new Error("Invalid storage download session.");
     }
-    return { transport: "onedrive", downloadUri: oneDriveUrl(session.downloadUri, "read"),
+    return { transport: session.transport, downloadUri: session.transport === "dropbox" ? dropboxDownloadUrl(session.downloadUri) : oneDriveUrl(session.downloadUri, "read"),
       payloadFileId, encryptedSize, expiresAt, revision, partialDownloadAllowed: true };
   }
   if (session.transport === "s3") return parseS3Session(session);
@@ -407,7 +408,8 @@ export function createDirectPayloadSource(
     ? AbortSignal.any([lifetimeController.signal, parentSignal])
     : lifetimeController.signal;
   let closed = false;
-  let pinnedOneDriveRevision: string | undefined;
+  let pinnedRevision: string | undefined;
+  let relayDropbox = false;
   let session: DirectPayloadSession | null = null;
   let pendingSession: Promise<DirectPayloadSession> | null = null;
   let pinnedPayloadFileId: string | null = null;
@@ -416,6 +418,7 @@ export function createDirectPayloadSource(
   const clear = () => {
     session = null;
     pendingSession = null;
+    pinnedRevision = undefined;
     pinnedPayloadFileId = null;
     pinnedEncryptedSize = null;
   };
@@ -468,14 +471,14 @@ export function createDirectPayloadSource(
       const nextSession = parseSession(body);
       if (closed || lifetimeSignal.aborted) throw abortError();
       if (
-        (pinnedOneDriveRevision !== undefined && (nextSession.transport !== "onedrive" || nextSession.revision !== pinnedOneDriveRevision)) ||
+        (pinnedRevision !== undefined && (!("revision" in nextSession) || nextSession.revision !== pinnedRevision)) ||
         (pinnedPayloadFileId !== null && nextSession.payloadFileId !== pinnedPayloadFileId) ||
         (pinnedEncryptedSize !== null && nextSession.encryptedSize !== pinnedEncryptedSize)
       ) {
         throw new Error("The encrypted payload changed while downloading. Start the download again.");
       }
 
-      if (nextSession.transport === "onedrive") pinnedOneDriveRevision = nextSession.revision;
+      if ("revision" in nextSession) pinnedRevision = nextSession.revision;
       pinnedPayloadFileId ??= nextSession.payloadFileId;
       pinnedEncryptedSize ??= nextSession.encryptedSize;
       session = nextSession;
@@ -540,20 +543,33 @@ export function createDirectPayloadSource(
     }
     if (range) headers.set("Range", `bytes=${range.start}-${range.end}`);
 
+    const signal = abortAwareSignal(lifetimeSignal, callerSignal);
+    const send = async () => {
+      if (relayDropbox && range && currentSession.transport === "dropbox") {
+        headers.set("X-VaultDrive-Revision", currentSession.revision);
+        return fetchImpl(sessionUrl, {
+          method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal, headers,
+        });
+      }
+      return fetchImpl(currentSession.downloadUri, {
+        headers, credentials: "omit", mode: "cors", referrerPolicy: "no-referrer",
+        cache: "no-store", redirect: "error", signal,
+      });
+    };
     let response: Response;
     try {
-      response = await fetchImpl(currentSession.downloadUri, {
-        headers,
-        credentials: "omit",
-        mode: "cors",
-        referrerPolicy: "no-referrer",
-        cache: "no-store",
-        redirect: "error",
-        signal: abortAwareSignal(lifetimeSignal, callerSignal),
-      });
+      response = await send();
     } catch {
       if (callerSignal?.aborted || closed || lifetimeSignal.aborted) throw abortError();
-      throw new PayloadTransportError("Could not connect to the storage provider to download this file.");
+      if (relayDropbox || !range || currentSession.transport !== "dropbox") {
+        throw new PayloadTransportError("Could not connect to the storage provider to download this file.");
+      }
+      // Some Dropbox download hosts block browser cross-origin requests.
+      relayDropbox = true;
+      response = await send().catch(() => {
+        if (signal.aborted) throw abortError();
+        throw new PayloadTransportError("Could not retrieve the encrypted Dropbox range.");
+      });
     }
 
     if (callerSignal?.aborted || closed || lifetimeSignal.aborted) {
@@ -598,7 +614,7 @@ export function createDirectPayloadSource(
         throw error;
       }
 
-      const provider = currentSession.transport === "s3" ? "Amazon S3"
+      const provider = currentSession.transport === "dropbox" ? "Dropbox" : currentSession.transport === "s3" ? "Amazon S3"
         : currentSession.transport === "gcs" ? "Google Cloud Storage"
           : currentSession.transport === "azure" ? "Azure Blob Storage" : currentSession.transport === "onedrive" ? "OneDrive" : "Google Drive";
       if (AUTH_RETRY_STATUSES.has(response.status)) {

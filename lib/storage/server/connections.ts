@@ -47,7 +47,7 @@ export async function listStorageSources(ownerId: string) {
     );
     for (const { id } of rows) enabled.add(id);
   }
-  return result.rows.map((source) => ({ ...source, allowUploads: ["google-drive", "onedrive"].includes(source.provider) || enabled.has(source.id) }));
+  return result.rows.map((source) => ({ ...source, allowUploads: ["google-drive", "onedrive", "dropbox"].includes(source.provider) || enabled.has(source.id) }));
 }
 
 export async function getOwnedSource(ownerId: string, id: string): Promise<StorageConnection | null> {
@@ -70,7 +70,7 @@ export async function createPendingDriveSource(
   googleSubject: string,
   label: string,
   seal: (id: string) => string,
-  provider: "google-drive" | "onedrive" = "google-drive",
+  provider: "google-drive" | "onedrive" | "dropbox" = "google-drive",
 ) {
   const id = randomUUID();
   await database.query(
@@ -90,7 +90,7 @@ export async function activateDriveSource(
   label: string,
   rebind: (source: StorageConnection, id: string) => string,
 ) {
-  if (!["google-drive", "onedrive"].includes(source.provider) || !source.googleSubject) return null;
+  if (!["google-drive", "onedrive", "dropbox"].includes(source.provider) || !source.googleSubject) return null;
   const client = await database.connect();
   try {
     await client.query("BEGIN");
