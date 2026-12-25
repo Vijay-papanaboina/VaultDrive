@@ -7,7 +7,6 @@ import { sha256 } from "@noble/hashes/sha2.js";
 
 const AGE_PLAIN_CHUNK = 64 * 1024;
 const AGE_CIPHER_CHUNK = AGE_PLAIN_CHUNK + 16;
-const SOURCE_CHUNK = 1024 * 1024;
 
 export interface ResumablePayloadContext {
   header: Uint8Array;
@@ -81,24 +80,6 @@ function streamKey(context: ResumablePayloadContext): Uint8Array {
   return hkdf(sha256, context.fileKey, context.nonce, new TextEncoder().encode("payload"), 32);
 }
 
-async function* plaintextFrom(
-  file: File,
-  header: Uint8Array,
-  offset: number
-): AsyncGenerator<Uint8Array> {
-  if (offset < header.byteLength) {
-    yield header.subarray(offset);
-    offset = header.byteLength;
-  }
-
-  let fileOffset = offset - header.byteLength;
-  while (fileOffset < file.size) {
-    const end = Math.min(fileOffset + SOURCE_CHUNK, file.size);
-    yield new Uint8Array(await file.slice(fileOffset, end).arrayBuffer());
-    fileOffset = end;
-  }
-}
-
 /**
  * Create one age v1 payload context. The public Encrypter creates the normal
  * random recipient header; decryptHeader gives us its matching file key so we
@@ -142,7 +123,7 @@ export function createResumableEncryptedPayloadStream(
   const prefix = concat(context.header, context.nonce);
   const plaintextSize = header.byteLength + file.size;
   const totalSize = prefix.byteLength + ciphertextPayloadSize(plaintextSize);
-  if (startCipherOffset < 0 || startCipherOffset > totalSize) {
+  if (!Number.isSafeInteger(startCipherOffset) || startCipherOffset < 0 || startCipherOffset > totalSize) {
     throw new Error("Upload resume offset is outside the encrypted payload.");
   }
 
@@ -152,40 +133,39 @@ export function createResumableEncryptedPayloadStream(
   const plainOffset = record * AGE_PLAIN_CHUNK;
   const key = streamKey(context);
 
+  let position = plainOffset;
+  let currentRecord = record;
+  let skip = recordCipherOffset;
+  let prefixPending = startCipherOffset < prefix.byteLength;
+  let cancelled = false;
+
   return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      try {
-        if (startCipherOffset < prefix.byteLength) {
-          controller.enqueue(prefix.subarray(startCipherOffset));
-        }
-
-        let pending: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-        let position = plainOffset;
-        let currentRecord = record;
-        let skip = recordCipherOffset;
-
-        for await (const source of plaintextFrom(file, header, plainOffset)) {
-          pending = pending.byteLength ? concat(pending, source) : source;
-          while (pending.byteLength >= AGE_PLAIN_CHUNK || position + pending.byteLength === plaintextSize) {
-            const take = Math.min(AGE_PLAIN_CHUNK, pending.byteLength);
-            if (take === 0) break;
-            const plain = pending.subarray(0, take);
-            pending = pending.subarray(take);
-            const isLast = position + plain.byteLength === plaintextSize;
-            const encrypted = chacha20poly1305(key, nonceForRecord(currentRecord, isLast)).encrypt(plain);
-            if (skip < encrypted.byteLength) controller.enqueue(encrypted.subarray(skip));
-            skip = 0;
-            position += plain.byteLength;
-            currentRecord++;
-          }
-        }
-        if (position !== plaintextSize) throw new Error("Selected file changed while uploading.");
-        controller.close();
-      } catch (error) {
-        controller.error(error);
+    async pull(controller) {
+      if (prefixPending) {
+        prefixPending = false;
+        controller.enqueue(prefix.subarray(startCipherOffset));
+        return;
       }
+      if (startCipherOffset === totalSize || position === plaintextSize) {
+        controller.close();
+        return;
+      }
+      const end = Math.min(position + AGE_PLAIN_CHUNK, plaintextSize);
+      const headerPart = position < header.byteLength ? header.subarray(position, Math.min(end, header.byteLength)) : new Uint8Array(0);
+      const fileStart = Math.max(0, position - header.byteLength);
+      const fileEnd = Math.max(0, end - header.byteLength);
+      const filePart = fileEnd > fileStart ? new Uint8Array(await file.slice(fileStart, fileEnd).arrayBuffer()) : new Uint8Array(0);
+      if (cancelled) return;
+      const plain = concat(headerPart, filePart);
+      if (plain.byteLength !== end - position) throw new Error("Selected file changed while uploading.");
+      const encrypted = chacha20poly1305(key, nonceForRecord(currentRecord, end === plaintextSize)).encrypt(plain);
+      position = end;
+      currentRecord++;
+      controller.enqueue(encrypted.subarray(skip));
+      skip = 0;
     },
-  });
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
 }
 
 function toBase64(bytes: Uint8Array): string {

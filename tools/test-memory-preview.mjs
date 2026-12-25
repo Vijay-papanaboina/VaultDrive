@@ -227,6 +227,21 @@ async function testMetadataLimitsAndRoundTrip() {
     );
     assert.equal(networkCalls, 0, "oversized details rejection should precede network access");
 
+    for (const bad of [
+      { name: "bad", description: {} },
+      { name: "bad", date: null },
+      { name: "bad", extra: [] },
+      { name: "bad", extra: { size_bytes: "NaN" } },
+    ]) {
+      await assert.rejects(encryptMetaZip(IDENTITY, { details: bad, thumbnailBytes: null, thumbnailFilename: null }));
+      const enc = new Encrypter();
+      enc.addRecipient(await age.identityToRecipient(IDENTITY));
+      const { zipSync, strToU8 } = await import("fflate");
+      const payload = await enc.encrypt(zipSync({ "details.json": strToU8(JSON.stringify(bad)) }));
+      await assert.rejects(decryptMetaZip(IDENTITY, payload));
+    }
+    await encryptMetaZip(IDENTITY, { details: { name: "ok", extra: { size_bytes: "321", other: true } }, thumbnailBytes: null, thumbnailFilename: null });
+
     const details = {
       name: "ordinary-fixture.bin",
       description: "metadata round trip",

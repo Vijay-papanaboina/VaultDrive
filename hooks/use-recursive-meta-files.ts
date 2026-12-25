@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQueries, useQueryClient } from "@tanstack/react-query";
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
 import { fetchMetaBytes, fetchMetaList, fetchSubfolders } from "@/lib/drive-client";
@@ -24,6 +24,8 @@ export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: str
   const [refreshKey, setRefreshKey] = useState(0);
   const [files, setFiles] = useState<ProgressiveMetaFile[]>([]);
   const [folderIdToPath, setFolderIdToPath] = useState<Record<string, string>>({});
+  // Pin the displayed folders while allowing normal cache collection on exit.
+  useQueries({ queries: Object.keys(folderIdToPath).map((id) => ({ queryKey: ["decrypted-folder", id], queryFn: skipToken, enabled: false })) });
   const [isCrawling, setIsCrawling] = useState(false);
   const [isDecrypting, setIsDecrypting] = useState(false);
   const [error, setError] = useState<string | null>(null);

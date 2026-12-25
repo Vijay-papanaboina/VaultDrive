@@ -143,6 +143,25 @@ function decodePayloadFilename(filenameBytes: Uint8Array): string {
   return filename;
 }
 
+function validateDetails(value: unknown): asserts value is MetaDetails {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid details.json.");
+  const details = value as Record<string, unknown>;
+  if (typeof details.name !== "string") throw new Error('details.json missing required "name" field');
+  for (const field of ["description", "date"]) {
+    if (details[field] !== undefined && typeof details[field] !== "string") throw new Error(`Invalid details.json ${field}.`);
+  }
+  if (details.extra !== undefined) {
+    if (!details.extra || typeof details.extra !== "object" || Array.isArray(details.extra)) throw new Error("Invalid details.json extra.");
+    const size = (details.extra as Record<string, unknown>).size_bytes;
+    if (size !== undefined) {
+      const numeric = typeof size === "number" || (typeof size === "string" && size.trim() !== "");
+      if (!numeric || !Number.isSafeInteger(Number(size)) || Number(size) < 0) {
+        throw new Error("Invalid details.json size_bytes.");
+      }
+    }
+  }
+}
+
 /**
  * Decrypt an age-encrypted zip .meta file.
  *
@@ -167,12 +186,8 @@ export async function decryptMetaZip(
   // Step 3: parse details.json
   const detailsBytes = files["details.json"];
   if (!detailsBytes) throw new Error("details.json not found in meta zip");
-  const details: MetaDetails = JSON.parse(
-    new TextDecoder().decode(detailsBytes)
-  );
-  if (typeof details.name !== "string") {
-    throw new Error('details.json missing required "name" field');
-  }
+  const details: unknown = JSON.parse(new TextDecoder().decode(detailsBytes));
+  validateDetails(details);
 
   // Step 4: find thumbnail (optional — any image file that isn't details.json)
   const thumbEntry = Object.entries(files).find(
@@ -207,6 +222,7 @@ export async function encryptMetaZip(
   identity: string,
   input: MetaArchiveInput
 ): Promise<Uint8Array> {
+  validateDetails(input.details);
   const details = new TextEncoder().encode(JSON.stringify(input.details, null, 2));
   if (details.byteLength > MAX_META_DETAILS_BYTES) throw new Error("File details exceed 1 MiB.");
   if ((input.thumbnailBytes?.byteLength ?? 0) > MAX_META_THUMBNAIL_BYTES) {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "fs";
 import path from "path";
+import { MAX_ENCRYPTED_METADATA_BYTES, MAX_METADATA_DETAILS_BYTES, MAX_METADATA_THUMBNAIL_BYTES } from "../lib/metadata-limits.ts";
 import { unlockIdentity } from "../lib/vault-key.ts";
 import readline from "readline";
 import { Writable, Readable } from "stream";
@@ -158,22 +159,23 @@ const IMAGE_EXTS = /\.(webp|jpg|jpeg|png|gif|avif|bmp|svg)$/i;
 
 async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, state) {
   // Read all items in the current directory
-  const items = fs.readdirSync(currentDir);
+  const items = fs.readdirSync(currentDir, { withFileTypes: true });
 
   // Separate files and directories
   const files = [];
   const dirs = [];
 
-  for (const item of items) {
+  for (const entry of items) {
+    const item = entry.name;
     const fullPath = path.join(currentDir, item);
-    const stat = fs.statSync(fullPath);
-    if (stat.isDirectory()) {
+    if (resolvedOutputDir && path.resolve(fullPath) === path.resolve(resolvedOutputDir)) continue;
+    if (entry.isDirectory()) {
       // Ignore directory named 'encrypted'
       if (item === "encrypted" || item.startsWith(".vaultdrive-cli-")) continue;
       // Also ignore standard ignorable directories
       if (item === ".git" || item === "node_modules" || item === ".next") continue;
       dirs.push(fullPath);
-    } else if (stat.isFile()) {
+    } else if (entry.isFile()) {
       files.push(item);
     }
   }
@@ -193,25 +195,26 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
       targetOutputDir = path.join(currentDir, "encrypted");
     }
 
-    for (const imageFile of imageFiles) {
-      const baseName = path.parse(imageFile).name;
-      const imagePath = path.join(currentDir, imageFile);
-
-      // Find the original file matching this base name in current folder
-      const origFile = files.find((f) => {
-        const parts = path.parse(f);
-        if (parts.name !== baseName || f === imageFile) return false;
-        const fullPath = path.join(currentDir, f);
-        try {
-          return fs.statSync(fullPath).isFile();
-        } catch {
-          return false;
-        }
-      });
-
-      if (!origFile) {
-        continue;
+    const groups = new Map();
+    for (const name of files) {
+      const stem = path.parse(name).name;
+      groups.set(stem, [...(groups.get(stem) ?? []), name]);
+    }
+    const pairs = [];
+    for (const [stem, group] of groups) {
+      const images = group.filter((name) => IMAGE_EXTS.test(name));
+      if (!images.length || group.length < 2) continue;
+      let imageFile;
+      if (group.length === 2 && images.length === 1) imageFile = images[0];
+      else if (group.length === 2 && images.length === 2) {
+        const webpImages = images.filter((name) => /\.webp$/i.test(name));
+        if (webpImages.length === 1) imageFile = webpImages[0];
       }
+      if (!imageFile) throw new Error(`Ambiguous thumbnail matches for ${stem} in ${currentDir}.`);
+      pairs.push([imageFile, group.find((name) => name !== imageFile)]);
+    }
+    for (const [imageFile, origFile] of pairs) {
+      const imagePath = path.join(currentDir, imageFile);
 
       if (!hasEncryptedFiles) {
         // Create directory on first write at this level
@@ -248,6 +251,8 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
       };
 
       // 2. Read preview image bytes
+      if (fs.statSync(imagePath).size > MAX_METADATA_THUMBNAIL_BYTES) throw new Error("Thumbnail exceeds 24 MiB.");
+      if (Buffer.byteLength(JSON.stringify(details)) > MAX_METADATA_DETAILS_BYTES) throw new Error("File details exceed 1 MiB.");
       const imageBytes = new Uint8Array(fs.readFileSync(imagePath));
 
       // 3. Zip files in-memory preserving original image filename
@@ -263,6 +268,8 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
       const enc = new Encrypter();
       enc.addRecipient(recipient);
       const encryptedBytes = await enc.encrypt(zipData);
+
+      if (encryptedBytes.byteLength > MAX_ENCRYPTED_METADATA_BYTES) throw new Error("Encrypted metadata exceeds 25 MiB.");
 
       // 5. Encrypt single-pass combined stream: [4-byte len] + [filename] + [file contents] -> age -> <ID>
       const filenameBytes = Buffer.from(origFile, "utf8");

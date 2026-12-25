@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
 import { fetchMetaBytes, fetchMetaList } from "@/lib/drive-client";
@@ -33,6 +33,8 @@ export function useMetaFiles(
   const { hasPassphrase, keyVersion, getPassphrase, registerSensitiveCleanup, setDismissedPassphraseError } = useCrypto();
   const { sourceId, encryptedMeta } = useStorageSource();
   const queryClient = useQueryClient();
+  // Keep displayed thumbnail URLs alive until this folder is left.
+  useQuery({ queryKey: ["decrypted-folder", folderId], queryFn: skipToken, enabled: false });
 
   const { data: driveFiles, error: listError, isFetching: isListLoading, dataUpdatedAt } = useQuery<DriveMetaFile[]>({
     queryKey: ["meta-list", folderId],

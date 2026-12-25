@@ -125,6 +125,29 @@ async function verifyCollisionProtection() {
   }
 }
 
+async function verifyInputSafety() {
+  const input = path.join(testRoot, "input-safety");
+  const output = path.join(input, "output");
+  fs.mkdirSync(output, { recursive: true });
+  fs.writeFileSync(path.join(input, "photo.jpg"), "original");
+  fs.writeFileSync(path.join(input, "photo.webp"), "thumbnail");
+  fs.writeFileSync(path.join(output, "ignored.txt"), "not an input");
+  fs.writeFileSync(path.join(output, "ignored.webp"), "not a thumbnail");
+  fs.symlinkSync(input, path.join(input, "loop"), "dir");
+  await runPackager(["-i", input, "-o", output, "-s", "5000"]);
+  assert.ok(fs.existsSync(path.join(output, "5000")));
+  assert.equal(fs.existsSync(path.join(output, "output")), false);
+  assert.equal(fs.existsSync(path.join(output, "5001")), false);
+
+  fs.writeFileSync(path.join(input, "photo.png"), "ambiguous");
+  await runPackager(["-i", input, "-o", output, "-s", "5002"], "Ambiguous thumbnail matches");
+  fs.unlinkSync(path.join(input, "photo.png"));
+  const image = fs.openSync(path.join(input, "photo.webp"), "w");
+  fs.ftruncateSync(image, 24 * 1024 * 1024 + 1);
+  fs.closeSync(image);
+  await runPackager(["-i", input, "-o", output, "-s", "5003"], "Thumbnail exceeds 24 MiB");
+}
+
 async function verifyLevel(outputLevelDir, refLevelDir, testCases, identity) {
   console.log(`\n🧪 Verifying files in output level: ${outputLevelDir}`);
 
@@ -408,12 +431,13 @@ async function run() {
     await verifyAllLevels(MIRROR_OUTPUT_DIR, true);
     const output = path.join(testRoot, "cli-output");
     const meta = fs.readdirSync(MIRROR_OUTPUT_DIR).find(name => name.endsWith(".meta"));
-    for (const args of [["-f", path.join(MIRROR_OUTPUT_DIR, meta)], ["-d", MIRROR_OUTPUT_DIR]]) {
+    for (const [index, args] of [["-f", path.join(MIRROR_OUTPUT_DIR, meta)], ["-d", MIRROR_OUTPUT_DIR]].entries()) {
+      const destination = index === 0 ? path.join(testRoot, "single-output") : output;
       const result = spawnSync(process.execPath, [
-        "tools/decrypt-file.mjs", "-k", KEY_PATH, ...args, "-o", output,
+        "tools/decrypt-file.mjs", "-k", KEY_PATH, ...args, "-o", destination,
       ], { input: PASSPHRASE + "\n", encoding: "utf8" });
       assert.equal(result.status, 0, result.stderr);
-      assert.ok(fs.existsSync(path.join(output, "meta", path.parse(meta).name + ".details.json")));
+      assert.ok(fs.existsSync(path.join(destination, "meta", path.parse(meta).name + ".details.json")));
     }
     assert.equal(fs.readFileSync(path.join(output, "file1.mp4"), "utf8"), TEST_LEVELS["."][0].content);
     const encrypt = new Encrypter();
@@ -437,6 +461,12 @@ async function run() {
     assert.equal(fs.readFileSync(path.join(output, "file1.mp4"), "utf8"), TEST_LEVELS["."][0].content);
     assert.equal(fs.readFileSync(path.join(output, "file4.mkv"), "utf8"), TEST_LEVELS["."][1].content);
     await verifyCollisionProtection();
+    await verifyInputSafety();
+    const existing = fs.readFileSync(path.join(output, "file1.mp4"));
+    const collision = spawnSync(process.execPath, ["tools/decrypt-file.mjs", "-k", KEY_PATH, "-f", path.join(MIRROR_OUTPUT_DIR, path.parse(meta).name), "-o", output], { input: PASSPHRASE + "\n", encoding: "utf8" });
+    assert.equal(collision.status, 1);
+    assert.deepEqual(fs.readFileSync(path.join(output, "file1.mp4")), existing);
+    assert.ok(!fs.readdirSync(output).some(name => name.endsWith(".part")));
     console.log("🟢 Phase 1 (Mirror Mode) Passed.");
 
     // === PHASE 2: TEST IN-PLACE MODE (no -o flag) ===

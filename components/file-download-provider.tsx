@@ -1,5 +1,7 @@
 "use client";
 
+import { openNewDirectoryFile } from "@/lib/directory-download-destination";
+
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
@@ -194,12 +196,7 @@ async function chooseDirectoryDestination(): Promise<FileDestination | undefined
   const directory = await fileSystemWindow.showDirectoryPicker({ mode: "readwrite" });
   return {
     sharedDirectory: true,
-    open: async (filename) => {
-      const handle = await directory.getFileHandle(safeFilename(filename), {
-        create: true,
-      });
-      return handle.createWritable();
-    },
+    open: (filename) => openNewDirectoryFile(directory, safeFilename(filename)),
   };
 }
 

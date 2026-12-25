@@ -46,7 +46,7 @@ The web OAuth configuration uses Drive write access so the authenticated server 
 
 VaultDrive provides command-line scripts inside the `tools/` directory. These tools are built using native Node.js ESM and depend on shared packages in the repository (e.g. `@scure/base`, `age-encryption`, and `fflate`). Make sure dependencies are installed first:
 ```bash
-npm install
+pnpm install
 ```
 
 ### A. VaultDrive CLI Packaging Tool
@@ -58,6 +58,8 @@ npm install
 * `--start-id`, `-s`: (Required) Starting positive safe integer ID for encrypted output. IDs increment globally.
 * `--output`, `-o`: (Optional) Directory where the encrypted output structure is saved. If omitted, saves inside `encrypted/` subfolders within the input directory.
 * `--vault-key`, `-k`: (Required) Encrypted key file from **Vault key and backups**. Enter the passphrase when prompted.
+
+The packager skips symlinks and its output subtree. Each stem must identify one original and one thumbnail; for two images, a single WebP is selected as the thumbnail. Ambiguous matches are rejected. Thumbnails are limited to 24 MiB.
 
 The packager refuses to replace an existing payload or sidecar. It writes each pair to a staging directory and publishes the payload before the sidecar. Use an output filesystem that supports hard links.
 
@@ -80,6 +82,8 @@ Payload files produced by the packager decrypt to a four-byte big-endian filenam
 * `--file`, `-f`: Path to a single encrypted payload or `.meta` file.
 * `--dir`, `-d`: Path to a directory containing encrypted files to scan and decrypt recursively.
 * `--output`, `-o`: (Optional) Directory where the decrypted mirror structure is written. If omitted, decrypts in-place inside `decrypted/` folders.
+
+Restores refuse to overwrite existing files. Metadata thumbnails are named `<ID>.thumbnail.<ext>`, and publication requires a filesystem supporting hard links.
 
 #### Usage Example
 ```bash

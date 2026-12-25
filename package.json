@@ -9,7 +9,7 @@
     "lint": "eslint",
     "db:migrate": "node tools/migrate-database.mjs",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "node tools/test-s3-preview-transport.mjs && node tools/test-memory-preview.mjs && node tools/test-cli.mjs",
+    "test": "node tools/test-directory-download.mjs && node tools/test-resumable-upload.mjs && node tools/test-s3-preview-transport.mjs && node tools/test-memory-preview.mjs && node tools/test-cli.mjs",
     "test:migrations": "node tools/test-database-migrations.mjs",
     "test:storage": "node tools/test-storage-connections.mjs"
   },

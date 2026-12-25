@@ -1,5 +1,7 @@
 "use client";
 
+import { UploadProtocolError, parseReceivedOffset, resumableStatus, validateRetryCompletion } from "@/lib/resumable-status";
+
 import { sessionFetch } from "@/lib/session-fetch";
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -129,19 +131,6 @@ function isSameSource(file: File, descriptor: PayloadDescriptor): boolean {
   return file.name === descriptor.filename && file.size === descriptor.size && file.lastModified === descriptor.lastModified;
 }
 
-class UploadProtocolError extends Error {}
-
-function parseReceivedOffset(response: Response, allowMissing = false): number {
-  const range = response.headers.get("Range");
-  if (range === null && allowMissing) return 0;
-  const match = range === null ? null : /^bytes=0-(\d+)$/.exec(range);
-  const end = match ? Number(match[1]) : NaN;
-  if (!Number.isSafeInteger(end) || end < 0) {
-    throw new UploadProtocolError("The storage provider did not confirm the uploaded byte range.");
-  }
-  return end + 1;
-}
-
 function replacementSessionUrl(response: Response): string | undefined {
   const location = response.headers.get("Location");
   if (!location) return undefined;
@@ -238,6 +227,7 @@ async function uploadEncryptedMeta(
       asUploadBody(encryptedMeta.subarray(offset, endExclusive)),
       signal
     );
+    await response.body?.cancel().catch(() => undefined);
     if (finalChunk) {
       if (response.status !== 200 && response.status !== 201) {
         throw new Error(`${provider} rejected encrypted metadata (HTTP ${response.status}).`);
@@ -411,26 +401,27 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
           undefined,
           requestSignal,
         );
-        acceptReplacementSessionUrl(response);
-        ensureCurrent();
-        if (state.transport === "onedrive" && response.status === 404) {
-          // OneDrive closes the session immediately after accepting the final fragment.
-          const status = await sessionFetch(storageApiPath(state.sourceId, "upload/status"), {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ metaFileId: state.metaFileId }), signal: requestSignal,
-          });
-          if (!status.ok || (await status.json()).offset !== state.encryptedSize) {
-            throw new UploadProtocolError("The OneDrive upload session expired. Restart the upload.");
+        try {
+          acceptReplacementSessionUrl(response);
+          ensureCurrent();
+          if (state.transport === "onedrive" && response.status === 404) {
+            const status = await sessionFetch(storageApiPath(state.sourceId, "upload/status"), {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ metaFileId: state.metaFileId }), signal: requestSignal,
+            });
+            if (!status.ok) {
+              await status.body?.cancel().catch(() => undefined);
+              throw new UploadProtocolError("The OneDrive upload session expired. Restart the upload.");
+            }
+            if ((await status.json()).offset !== state.encryptedSize) {
+              throw new UploadProtocolError("The OneDrive upload session expired. Restart the upload.");
+            }
+            return { complete: true, offset: state.encryptedSize };
           }
-          return { complete: true, offset: state.encryptedSize };
+          return resumableStatus(response, state.encryptedSize, resumableProvider);
+        } finally {
+          await response.body?.cancel().catch(() => undefined);
         }
-        if (response.ok) return { complete: true, offset: state.encryptedSize };
-        if (response.status !== 308) throw new Error(`${resumableProvider} rejected the upload status check (HTTP ${response.status}).`);
-        const offset = parseReceivedOffset(response, true);
-        if (!Number.isSafeInteger(offset) || offset < 0 || offset > state.encryptedSize) {
-          throw new Error(`${resumableProvider} returned an invalid upload offset.`);
-        }
-        return { complete: false, offset };
       };
 
       const blockProvider = state.transport === "azure" ? "Azure Blob Storage" : "Amazon S3";
@@ -580,7 +571,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
                   asUploadBody(body),
                   requestSignal,
                 );
-                acceptReplacementSessionUrl(response);
+                try { acceptReplacementSessionUrl(response); } finally { await response.body?.cancel().catch(() => undefined); }
                 ensureCurrent();
                 if (response.status === 200 || response.status === 201) {
                   if (chunkStart + chunk.byteLength !== state.encryptedSize) {
@@ -592,7 +583,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
                 }
                 if (response.status !== 308) throw new Error(`${resumableProvider} rejected the encrypted payload chunk (HTTP ${response.status}).`);
                 const received = parseReceivedOffset(response);
-                if (received < chunkStart || received > chunkStart + chunk.byteLength) {
+                if (received < chunkStart || received > chunkStart + chunk.byteLength || received >= state.encryptedSize) {
                   throw new UploadProtocolError(`${resumableProvider} confirmed an unexpected upload offset.`);
                 }
                 if (received <= chunkStart + sentFrom) {
@@ -606,6 +597,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
                 if (attempts++ >= 3) throw error;
                 const retryStatus = await queryStatus();
                 ensureCurrent();
+                validateRetryCompletion(retryStatus.complete, chunkStart + chunk.byteLength, state.encryptedSize, resumableProvider);
                 if (retryStatus.complete) { offset = state.encryptedSize; sentFrom = chunk.byteLength; break; }
                 if (retryStatus.offset < chunkStart || retryStatus.offset > chunkStart + chunk.byteLength) throw new Error(`${resumableProvider} resumed outside the current encrypted chunk.`);
                 sentFrom = retryStatus.offset - chunkStart;

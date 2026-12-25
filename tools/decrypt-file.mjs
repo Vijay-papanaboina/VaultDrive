@@ -153,8 +153,7 @@ async function decryptSinglePassPayload(filePath, outputDir, identity) {
       temporary = candidate;
       await pipeline(chunks, file.createWriteStream());
     });
-    await fs.promises.rename(temporary, outputPath);
-    temporary = undefined;
+    await fs.promises.link(temporary, outputPath);
     return outputPath;
   } finally {
     input.destroy();
@@ -204,15 +203,16 @@ async function decryptMetaZip(filePath, outputDir, identity) {
     let targetFileName = entryName;
     if (entryName === "details.json") {
       targetFileName = `${metaId}.details.json`;
+    } else {
+      targetFileName = `${metaId}.thumbnail${path.extname(entryName)}`;
     }
     const targetPath = path.join(metaOutputDir, safeName(targetFileName));
     const temporary = path.join(metaOutputDir, randomUUID() + ".part");
     fs.writeFileSync(temporary, entryBytes, { mode: 0o600, flag: "wx" });
     try {
-      fs.renameSync(temporary, targetPath);
-    } catch (error) {
+      fs.linkSync(temporary, targetPath);
+    } finally {
       fs.unlinkSync(temporary);
-      throw error;
     }
     extractedPaths.push(targetFileName);
   }

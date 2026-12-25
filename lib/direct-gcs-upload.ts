@@ -25,7 +25,7 @@ export function directGcsUpload(url: string, contentRange: string, body: ArrayBu
     referrerPolicy: "no-referrer",
     cache: "no-store",
     // Cloud Storage returns 308 without Location until all bytes are received.
-    redirect: "follow",
+    redirect: "error",
     signal,
   }).then(async (response) => {
     if (response.redirected) {

@@ -37,8 +37,6 @@ export function useDriveFileBrowserState({
   const [sortedIds, setSortedIds] = useState<string[]>(() => files.map((file) => file.driveFile.id));
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
-  const latestAppliedRequestIdRef = useRef(0);
-  const requestKeyByIdRef = useRef(new Map<number, string>());
 
   const fileById = useMemo(() => {
     return new Map(files.map((file) => [file.driveFile.id, file]));
@@ -65,7 +63,6 @@ export function useDriveFileBrowserState({
     const tail = files.slice(-2).map((file) => file.driveFile.id).join("|");
     return `${files.length}::${head}::${tail}`;
   }, [files]);
-  const currentComputeKey = `${filesKey}::${debouncedSearchQuery}::${sortBy}::${sortOrder}`;
 
   const [prevFilesKey, setPrevFilesKey] = useState(filesKey);
   if (prevFilesKey !== filesKey) {
@@ -81,13 +78,7 @@ export function useDriveFileBrowserState({
 
     const handleMessage = (event: MessageEvent<{ requestId: number; orderedIds: string[] }>) => {
       const { requestId, orderedIds: nextOrderedIds } = event.data;
-      if (requestId < latestAppliedRequestIdRef.current) return;
-
-      const requestKey = requestKeyByIdRef.current.get(requestId);
-      if (!requestKey) return;
-
-      latestAppliedRequestIdRef.current = requestId;
-      requestKeyByIdRef.current.delete(requestId);
+      if (requestId !== requestIdRef.current) return;
 
       setSortedIds(nextOrderedIds);
     };
@@ -113,7 +104,6 @@ export function useDriveFileBrowserState({
 
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
-    requestKeyByIdRef.current.set(requestId, currentComputeKey);
 
     workerRef.current.postMessage({
       type: "compute",
@@ -122,7 +112,7 @@ export function useDriveFileBrowserState({
       sortBy,
       sortOrder,
     });
-  }, [currentComputeKey, debouncedSearchQuery, sortBy, sortOrder]);
+  }, [indexedFiles, debouncedSearchQuery, sortBy, sortOrder]);
 
   const sortedFiles = useMemo(() => {
     return sortedIds
