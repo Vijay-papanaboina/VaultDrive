@@ -23,7 +23,7 @@ interface MetaGridProps {
 
 const PAGE_SIZE = 32;
 
-/** Detect age decryption failure (wrong passphrase), not format errors */
+/** Detect age identity mismatch, not format errors */
 function isPassphraseError(msg: string): boolean {
   const lower = msg.toLowerCase();
   return (
@@ -265,11 +265,11 @@ export function MetaGrid({ files, isLoading, error, relativePath, getRelativePat
 
         <div className="flex flex-col gap-1">
           <p className={`font-medium ${passphraseErr ? "text-amber-400" : "text-destructive"}`}>
-            {passphraseErr ? "Wrong passphrase" : "Failed to load files"}
+            {passphraseErr ? "Vault key mismatch" : "Failed to load files"}
           </p>
           <p className="text-sm text-muted-foreground">
             {passphraseErr
-              ? "Decryption failed. The passphrase you entered doesn't match these files."
+              ? "Decryption failed. These files may belong to another vault or be damaged."
               : error}
           </p>
         </div>
@@ -283,7 +283,7 @@ export function MetaGrid({ files, isLoading, error, relativePath, getRelativePat
             onClick={() => clearPassphrase()}
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Re-enter passphrase
+            Unlock again
           </Button>
         )}
       </div>

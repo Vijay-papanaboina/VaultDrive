@@ -1,4 +1,4 @@
-import { auth } from "@/lib/auth";
+import { checkSession, attachSessionCookies } from "@/lib/server-session";
 import { DriveApiError } from "@/lib/google-drive";
 import { RequestBodyTooLargeError } from "@/lib/bounded-request-body";
 import { requireActiveSource } from "./connections";
@@ -21,15 +21,30 @@ export function assertSameOrigin(request: Request) {
   }
 }
 
-export async function requireStorageSession(headers: Headers) {
-  const session = await auth.api.getSession({ headers, query: { disableCookieCache: true } });
-  if (!session) throw new StorageError("Sign in to VaultDrive.", 401);
+export class SessionExpired extends StorageError {
+  readonly cookies: string[];
+  readonly navigation: boolean;
+
+  constructor(cookies: string[], navigation: boolean) {
+    super("Sign in to VaultDrive.", 401);
+    this.cookies = cookies;
+    this.navigation = navigation;
+  }
+}
+
+export async function requireStorageSession(headers: Headers, fresh = true) {
+  const { session, cookies } = await checkSession(headers, fresh);
+  if (!session) throw new SessionExpired(cookies, headers.get("sec-fetch-mode") === "navigate");
   return session;
 }
 
 export async function storageConnector(request: Request, sourceId: string): Promise<StorageConnector> {
-  const { user } = await requireStorageSession(request.headers);
-  const source = await requireActiveSource(user.id, sourceId);
+  const { user } = await requireStorageSession(request.headers, request.method !== "GET");
+  return storageConnectorForOwner(user.id, sourceId);
+}
+
+export async function storageConnectorForOwner(ownerId: string, sourceId: string): Promise<StorageConnector> {
+  const source = await requireActiveSource(ownerId, sourceId);
   if (!source) throw new StorageError("Storage source not found.", 404);
   switch (source.provider) {
     case "google-drive": return googleDriveConnector(source);
@@ -40,7 +55,7 @@ export async function storageConnector(request: Request, sourceId: string): Prom
         import("./s3-connections"),
         import("./s3-connector"),
       ]);
-      const settings = await getS3Settings(user.id, source.id);
+      const settings = await getS3Settings(ownerId, source.id);
       if (!settings) throw new StorageError("Storage source not found.", 404);
       return s3Connector(source.id, source.label, settings);
     }
@@ -49,7 +64,7 @@ export async function storageConnector(request: Request, sourceId: string): Prom
         import("./gcs-connections"),
         import("./gcs-connector"),
       ]);
-      const settings = await getGcsSettings(user.id, source.id);
+      const settings = await getGcsSettings(ownerId, source.id);
       if (!settings) throw new StorageError("Storage source not found.", 404);
       return gcsConnector(source.id, source.label, settings);
     }
@@ -58,7 +73,7 @@ export async function storageConnector(request: Request, sourceId: string): Prom
         import("./azure-connections"),
         import("./azure-connector"),
       ]);
-      const settings = await getAzureSettings(user.id, source.id);
+      const settings = await getAzureSettings(ownerId, source.id);
       if (!settings) throw new StorageError("Storage source not found.", 404);
       return azureConnector(source.id, source.label, settings);
     }
@@ -67,6 +82,12 @@ export async function storageConnector(request: Request, sourceId: string): Prom
 }
 
 export function storageErrorResponse(error: unknown) {
+  if (error instanceof SessionExpired) {
+    const response = error.navigation
+      ? new Response(null, { status: 303, headers: { ...NO_STORE, Location: "/" } })
+      : new Response(error.message, { status: 401, headers: { ...NO_STORE, "X-VaultDrive-Session": "expired" } });
+    return attachSessionCookies(response, error.cookies);
+  }
   if (error instanceof StorageError) return new Response(error.message, { status: error.status, headers: NO_STORE });
   const inputStatus = error instanceof RequestBodyTooLargeError ? 413
     : error instanceof DriveApiError ? error.status : 500;

@@ -2,7 +2,7 @@ import { createPendingDriveSource } from "@/lib/storage/server/connections";
 import { sealCredential } from "@/lib/storage/server/credentials";
 import { consumeOAuth } from "@/lib/storage/server/oauth";
 import { microsoftToken } from "@/lib/storage/server/onedrive-credentials";
-import { appOrigin, NO_STORE, requireStorageSession } from "@/lib/storage/server/request";
+import { appOrigin, NO_STORE, requireStorageSession, SessionExpired, storageErrorResponse } from "@/lib/storage/server/request";
 
 function go(path: string) {
   return new Response(null, { status: 303, headers: { ...NO_STORE, Location: new URL(path, appOrigin()).href } });
@@ -26,7 +26,8 @@ export async function GET(request: Request) {
     const id = await createPendingDriveSource(user.id, drive.id, label, (id) =>
       sealCredential("onedrive", grant.refresh, user.id, id), "onedrive");
     return go(`/sources/${id}/setup`);
-  } catch {
+  } catch (error) {
+    if (error instanceof SessionExpired) return storageErrorResponse(error);
     return go("/sources?notice=onedrive-failed");
   }
 }

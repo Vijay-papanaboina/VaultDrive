@@ -1,7 +1,9 @@
+import { deleteObjectPair } from "./delete-object-pair";
+import { backupBytes } from "./vault-backup";
 import { MAX_ENCRYPTED_METADATA_BYTES as MAX_METADATA_BYTES } from "@/lib/metadata-limits";
 import { safeObjectPath } from "./object-path";
 import { createHash } from "node:crypto";
-import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, HeadObjectCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { S3PayloadSession } from "@/lib/direct-payload-source";
 import type { BreadcrumbItem, DriveFolder, DriveMetaFile } from "@/types";
@@ -42,12 +44,11 @@ export function s3Connector(sourceId: string, label: string, settings: S3Setting
   const folderPath = (id: string) => id === "root" ? "" : decodePath(id, settings.prefix);
   const folderPrefix = (path: string) => settings.prefix + (path ? path + "/" : "");
   const relativePath = (key: string) => key.startsWith(settings.prefix) ? key.slice(settings.prefix.length) : "";
-  const access = () => getS3Access(settings, sourceId);
-  const execute = async <T>(signal: AbortSignal, run: (client: S3Client, signal: AbortSignal, expiresAt: number) => Promise<T>) => {
+  const execute = async <T>(signal: AbortSignal, run: (client: S3Client, signal: AbortSignal, expiresAt: number) => Promise<T>, write: boolean | "delete" = false) => {
     const operation = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     try {
       operation.throwIfAborted();
-      const { client, expiresAt } = await access();
+      const { client, expiresAt } = await getS3Access(settings, sourceId, write);
       operation.throwIfAborted();
       return await run(client, operation, expiresAt);
     } catch (error) {
@@ -77,6 +78,21 @@ export function s3Connector(sourceId: string, label: string, settings: S3Setting
   }
 
   return {
+    async saveVaultKey(name, record, signal) {
+      if (!settings.allowUploads) readOnly();
+      await execute(signal, async (client, abortSignal) => {
+        const Key = settings.prefix + name;
+        const options = { abortSignal };
+        const existing = await client.send(new GetObjectCommand({ ...bucket, Key, Range: "bytes=0-2048" }), options)
+          .catch(error => { if (s3Error(error).status !== 404) throw error; return null; });
+        if (existing && (!existing.Body || !existing.ETag)) throw new StorageError("Invalid backup.", 409);
+        const body = await backupBytes(record, existing?.Body ? new Response(existing.Body.transformToWebStream()) : undefined);
+        if (body) await client.send(new PutObjectCommand({
+          ...bucket, Key, Body: body, ContentType: "application/json",
+          ...(existing ? { IfMatch: existing.ETag } : { IfNoneMatch: "*" }),
+        }), options);
+      }, true);
+    },
     ...s3UploadMethods(sourceId, settings, (id) => folderPrefix(folderPath(id)), (key) => encodePath(relativePath(key))),
     listFolders(id, signal) {
       const prefix = folderPrefix(folderPath(id));
@@ -195,6 +211,20 @@ export function s3Connector(sourceId: string, label: string, settings: S3Setting
       });
     },
     async updateMetadata() { return readOnly(); },
-    async trash() { return readOnly(); },
+    async trash(id, expected) {
+      if (!settings.allowDeletes) throw new StorageError("S3 deletion is disabled.", 405);
+      const path = metadataPath(id, settings.prefix);
+      return execute(AbortSignal.timeout(30_000), async (client, abortSignal) => {
+        const options = { abortSignal };
+        return deleteObjectPair(id, settings.prefix + path, encodePath(path.slice(0, -5)), expected,
+          async Key => {
+            const object = await client.send(new HeadObjectCommand({ ...bucket, Key }), options);
+            return { revision: object.ETag, modifiedTime: object.LastModified?.toISOString() };
+          },
+          async (Key, IfMatch) => {
+            await client.send(new DeleteObjectCommand({ ...bucket, Key, IfMatch }), options);
+          });
+      }, "delete");
+    },
   };
 }

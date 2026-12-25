@@ -1,10 +1,9 @@
 import Link from "next/link";
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { Cloud, Folder } from "lucide-react";
 import { ConnectStoragePicker, SourceActions } from "@/components/storage-source-controls";
 import { SourcesSignOut } from "@/components/sources-sign-out";
-import { auth } from "@/lib/auth";
+import { getPageSession } from "@/lib/page-session";
 import { listStorageSources } from "@/lib/storage/server/connections";
 import { azureFederationConfig } from "@/lib/storage/server/azure-access";
 import { gcsBrokerConfig } from "@/lib/storage/server/gcs-access";
@@ -29,7 +28,7 @@ const notices: Record<string, string> = {
 };
 
 export default async function SourcesPage({ searchParams }: { searchParams: Promise<{ notice?: string }> }) {
-  const session = await auth.api.getSession({ headers: await headers(), query: { disableCookieCache: true } });
+  const session = await getPageSession();
   if (!session) redirect("/");
   const sources = await listStorageSources(session.user.id);
   const { notice } = await searchParams;
@@ -89,7 +88,7 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
                     <span className="block text-xs text-muted-foreground">
                       {objectStorage
                         ? source.rootFolderId
-                          ? `${provider} · ${source.allowUploads ? "Uploads enabled" : "Read only"}`
+                          ? `${provider} · ${source.allowUploads && source.allowDeletes ? "Uploads and deletion enabled" : source.allowDeletes ? "Deletion enabled" : source.allowUploads ? "Uploads enabled" : "Read only"}`
                           : provider + " · Configure bucket"
                         : source.rootFolderId ? provider : provider + " · Choose folder"}
                     </span>

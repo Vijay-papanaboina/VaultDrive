@@ -3,7 +3,7 @@ import { getOwnedSource } from "@/lib/storage/server/connections";
 import { StorageError } from "@/lib/storage/server/error";
 import { forgetAzureAccess, azureFederationConfig } from "@/lib/storage/server/azure-access";
 import { verifyAzureSource } from "@/lib/storage/server/azure-connector";
-import { activateAzureSource, getAzureSettings, parseAzureSettings, setAzureUploadPermission } from "@/lib/storage/server/azure-connections";
+import { activateAzureSource, getAzureSettings, parseAzureSettings, setAzurePermissions } from "@/lib/storage/server/azure-connections";
 import { appOrigin, assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
 import { storageBrowsePath } from "@/lib/storage-paths";
 
@@ -31,9 +31,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
     const active = source.rootFolderId ? await getAzureSettings(user.id, source.id) : null;
     if (source.rootFolderId && !active) throw new StorageError("Azure Blob Storage settings were not found.", 404);
     const allowUploads = form.get("allowUploads") === "on";
-    if (active && active.allowUploads === allowUploads) return redirectTo("/sources");
-    if (active && !allowUploads) {
-      if (!(await setAzureUploadPermission(user.id, source.id, false))) {
+    const allowDeletes = form.get("allowDeletes") === "on";
+    if (active && active.allowUploads === allowUploads && active.allowDeletes === allowDeletes) return redirectTo("/sources");
+    if (active && (!allowUploads || active.allowUploads) && (!allowDeletes || active.allowDeletes)) {
+      if (!(await setAzurePermissions(user.id, source.id, allowUploads, allowDeletes))) {
         throw new StorageError("Azure Blob Storage connection not found.", 404);
       }
       forgetAzureAccess(source.id);
@@ -43,7 +44,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
 
     let settings;
     try {
-      settings = active ? { ...active, allowUploads } : parseAzureSettings(form);
+      settings = active ? { ...active, allowUploads, allowDeletes } : parseAzureSettings(form);
     } catch {
       return redirectTo(setup + "?notice=invalid-config");
     }
@@ -59,7 +60,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
 
     request.signal.throwIfAborted();
     if (active) {
-      if (!(await setAzureUploadPermission(user.id, source.id, true))) {
+      if (!(await setAzurePermissions(user.id, source.id, allowUploads, allowDeletes))) {
         throw new StorageError("Azure Blob Storage connection not found.", 404);
       }
       forgetAzureAccess(source.id);

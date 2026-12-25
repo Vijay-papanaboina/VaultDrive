@@ -57,17 +57,14 @@ npm install
 * `--input`, `-i`: (Required) Input directory containing the original unencrypted files and their `.webp` thumbnails.
 * `--start-id`, `-s`: (Required) Starting positive safe integer ID for encrypted output. IDs increment globally.
 * `--output`, `-o`: (Optional) Directory where the encrypted output structure is saved. If omitted, saves inside `encrypted/` subfolders within the input directory.
-* `--keys`, `-k`: Key derivation mode. Enter a passphrase to derive and output the Public Key (Recipient) and Private Key (Identity), then exit.
+* `--vault-key`, `-k`: (Required) Encrypted key file from **Vault key and backups**. Enter the passphrase when prompted.
 
 The packager refuses to replace an existing payload or sidecar. It writes each pair to a staging directory and publishes the payload before the sidecar. Use an output filesystem that supports hard links.
 
 #### Usage Example
 ```bash
 # Package a folder starting with ID 100
-node tools/vaultdrive-cli.mjs -i /path/to/my-photos -s 100 -o /path/to/upload-package
-
-# Output derived age keys from a passphrase
-node tools/vaultdrive-cli.mjs --keys
+node tools/vaultdrive-cli.mjs -k ./export.dat -i /path/to/my-photos -s 100 -o /path/to/upload-package
 ```
 
 ---
@@ -76,9 +73,10 @@ node tools/vaultdrive-cli.mjs --keys
 * **File Path**: [tools/decrypt-file.mjs](../tools/decrypt-file.mjs)
 * **Purpose**: Decrypts downloaded age-encrypted payloads and `.meta` packages locally using a passphrase, restoring the original filenames and directory hierarchy.
 
-Payload files produced by the packager decrypt to a four-byte big-endian filename length, a UTF-8 filename, and the original file bytes. The browser download path uses the same format and the same derived age identity, but consumes the payload as a stream and writes chunks to the selected destination instead of first creating a complete decrypted output file.
+Payload files produced by the packager decrypt to a four-byte big-endian filename length, a UTF-8 filename, and the original file bytes. The browser download path uses the same format and the same unlocked age identity, but consumes the payload as a stream and writes chunks to the selected destination instead of first creating a complete decrypted output file.
 
 #### Options
+* `--vault-key`, `-k`: (Required) Encrypted key file for the vault.
 * `--file`, `-f`: Path to a single encrypted payload or `.meta` file.
 * `--dir`, `-d`: Path to a directory containing encrypted files to scan and decrypt recursively.
 * `--output`, `-o`: (Optional) Directory where the decrypted mirror structure is written. If omitted, decrypts in-place inside `decrypted/` folders.
@@ -86,7 +84,7 @@ Payload files produced by the packager decrypt to a four-byte big-endian filenam
 #### Usage Example
 ```bash
 # Decrypt an entire directory of downloaded files
-node tools/decrypt-file.mjs -d ./encrypted-files -o ./my-restored-files
+node tools/decrypt-file.mjs -k ./export.dat -d ./encrypted-files -o ./my-restored-files
 ```
 
 ---

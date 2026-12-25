@@ -11,13 +11,14 @@ interface GcsSetupPanelProps {
   account: string;
   brokerEmail: string | null;
   origin: string;
-  settings: { projectId: string; bucket: string; prefix: string } | null;
+  settings: { projectId: string; bucket: string; prefix: string; allowDeletes: boolean } | null;
   initialAllowUploads: boolean;
 }
 
 export function GcsSetupPanel({ sourceId, account, brokerEmail, origin, settings, initialAllowUploads }: GcsSetupPanelProps) {
   const [project, setProject] = useState(settings?.projectId ?? "");
   const [bucket, setBucket] = useState(settings?.bucket ?? "");
+  const [allowDeletes, setAllowDeletes] = useState(settings?.allowDeletes ?? false);
   const [allowUploads, setAllowUploads] = useState(initialAllowUploads);
   const [mode, setMode] = useState<"console" | "cli">("console");
   const projectId = isGcsProjectId(project.trim()) ? project.trim() : "<PROJECT_ID>";
@@ -47,6 +48,10 @@ export function GcsSetupPanel({ sourceId, account, brokerEmail, origin, settings
           <input type="checkbox" name="allowUploads" checked={allowUploads} onChange={(e) => setAllowUploads(e.target.checked)} />
           Allow encrypted uploads
         </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" name="allowDeletes" checked={allowDeletes} onChange={e => setAllowDeletes(e.target.checked)} />
+          Allow file deletion. Deleted pairs may be unrecoverable.
+        </label>
       </section>
 
       {brokerEmail && (
@@ -65,12 +70,17 @@ export function GcsSetupPanel({ sourceId, account, brokerEmail, origin, settings
           <p className="text-sm text-muted-foreground">
             Use a private bucket with uniform bucket-level access. VaultDrive restricts browsing and transfers to the vault prefix. The IAM grants below cover the bucket.
           </p>
+          <p className="text-sm text-muted-foreground">
+            Deletion requires storage.objects.get and storage.objects.delete. Storage Object User includes both.
+            {allowDeletes ? " Grant the role to the source service account before saving." : " Enable Allow file deletion to show the write grant."}
+            {" "}Deletion runs on the server and needs no browser DELETE rule.
+          </p>
           {mode === "console" ? (
             <>
               <ol className="list-decimal space-y-2 pl-5 text-sm">
                 <li>In IAM &amp; Admin → Service Accounts, create an account with ID <code>{account}</code> in the selected project. Reuse the account when updating this connection.</li>
                 <li>Open the account&apos;s Permissions tab. Grant the VaultDrive broker <strong>Service Account Token Creator</strong> on this account.</li>
-                <li>In the bucket&apos;s Permissions tab, grant the source service account <strong>Storage Object Viewer</strong>{allowUploads && <> and <strong>Storage Object User</strong></>}.</li>
+                <li>In the bucket&apos;s Permissions tab, grant the source service account <strong>Storage Object Viewer</strong>{(allowUploads || allowDeletes) && <> and <strong>Storage Object User</strong></>}.</li>
                 <li>In the bucket&apos;s Configuration tab, open <strong>Edit CORS configuration</strong> and add the values shown below.</li>
               </ol>
               <SetupSnippet title="Source service account" value={email} />
@@ -86,7 +96,7 @@ export function GcsSetupPanel({ sourceId, account, brokerEmail, origin, settings
   --role='roles/iam.serviceAccountTokenCreator' --condition=None`} />
               <SetupSnippet title="Grant bucket read access" value={`gcloud storage buckets add-iam-policy-binding 'gs://${bucketName}' \\
   --member='serviceAccount:${email}' --role='roles/storage.objectViewer' --condition=None`} />
-              {allowUploads && <SetupSnippet title="Grant bucket upload access" value={`gcloud storage buckets add-iam-policy-binding 'gs://${bucketName}' \\
+              {(allowUploads || allowDeletes) && <SetupSnippet title={allowDeletes ? "Grant bucket access for deletion" : "Grant bucket write access"} value={`gcloud storage buckets add-iam-policy-binding 'gs://${bucketName}' \\
   --member='serviceAccount:${email}' --role='roles/storage.objectUser' --condition=None`} />}
               <SetupSnippet title="View the existing CORS rules" value={`gcloud storage buckets describe 'gs://${bucketName}' --format='default(cors_config)'`} />
               <SetupSnippet title="Write the CORS JSON file" value={`cat > vaultdrive-gcs-cors.json <<'VAULTDRIVE_CORS'
@@ -100,7 +110,7 @@ VAULTDRIVE_CORS`} />
         </section>
       )}
 
-      <Button type="submit" disabled={!brokerEmail && !settings}>{settings ? "Save upload settings" : "Verify and connect"}</Button>
+      <Button type="submit" disabled={!brokerEmail && !settings}>{settings ? "Save permissions" : "Verify and connect"}</Button>
     </form>
   );
 }

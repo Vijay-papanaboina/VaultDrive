@@ -1,9 +1,8 @@
 import Link from "next/link";
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ArrowLeft, ChevronRight, Folder } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { auth } from "@/lib/auth";
+import { getPageSession } from "@/lib/page-session";
 import { dropboxConnector } from "@/lib/storage/server/dropbox-connector";
 import { oneDriveGraph, encodeId } from "@/lib/storage/server/onedrive-graph";
 import { listFolders } from "@/lib/google-drive";
@@ -16,7 +15,7 @@ export default async function DriveSetupPage({ params, searchParams }: {
   params: Promise<{ sourceId: string }>;
   searchParams: Promise<{ folder?: string }>;
 }) {
-  const session = await auth.api.getSession({ headers: await headers(), query: { disableCookieCache: true } });
+  const session = await getPageSession(true);
   if (!session) redirect("/");
   const { sourceId } = await params;
   const source = await getOwnedSource(session.user.id, sourceId);

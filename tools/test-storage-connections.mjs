@@ -3,10 +3,9 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
-import { betterAuth } from "better-auth";
 import {
   AbortMultipartUploadCommand, CompleteMultipartUploadCommand, CreateMultipartUploadCommand,
-  GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, ListPartsCommand, S3Client,
+  DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, ListPartsCommand, PutObjectCommand, S3Client,
 } from "@aws-sdk/client-s3";
 import { AssumeRoleCommand, AssumeRoleWithWebIdentityCommand, GetCallerIdentityCommand, STSClient } from "@aws-sdk/client-sts";
 
@@ -98,7 +97,7 @@ globalThis.fetch = async (input, init = {}) => {
   }
   assert.equal(url.origin, "https://www.googleapis.com");
   driveCalls++;
-  const id = url.pathname.split("/")[4];
+  const id = url.pathname.split("/")[url.pathname.startsWith("/upload/") ? 5 : 4];
   if (url.pathname.endsWith("/download")) {
     downloadSessions++;
     assert.equal(id, "original");
@@ -116,6 +115,13 @@ globalThis.fetch = async (input, init = {}) => {
     session.searchParams.set("upload_id", "fixture-session");
     return new Response(null, { headers: { Location: session.href } });
   }
+  if (!id && init.method === "POST" && url.searchParams.get("uploadType") === "multipart") {
+    const parts = init.body.split("\r\n\r\n");
+    const fields = JSON.parse(parts[1].split("\r\n")[0]);
+    const created = { ...fields, id: randomUUID(), trashed: false, bytes: new TextEncoder().encode(parts[2].split("\r\n")[0]) };
+    drive.set(created.id, created);
+    return Response.json({ id: created.id });
+  }
   if (!id && init.method === "POST") {
     assert.equal(init.headers.Authorization, "Bearer write-token");
     const fields = JSON.parse(init.body);
@@ -131,6 +137,11 @@ globalThis.fetch = async (input, init = {}) => {
     return Response.json({ files: entries.filter((entry) => name ? entry.name === name : entry.mimeType === folderMime) });
   }
   if (!drive.has(id)) return new Response(null, { status: 404 });
+  if (init.method === "PATCH" && url.searchParams.get("uploadType") === "media") {
+    assert.equal(init.headers.Authorization, "Bearer write-token");
+    drive.get(id).bytes = new Uint8Array(init.body);
+    return Response.json({ id });
+  }
   if (init.method === "PATCH") {
     const changes = JSON.parse(init.body);
     Object.assign(drive.get(id), changes);
@@ -140,6 +151,7 @@ globalThis.fetch = async (input, init = {}) => {
     drive.delete(id);
     return new Response(null, { status: 204 });
   }
+  if (url.searchParams.get("alt") === "media" && drive.get(id).bytes) return new Response(drive.get(id).bytes);
   if (url.searchParams.get("alt") === "media") return new Response(Uint8Array.of(1, 2, 3));
   return Response.json(drive.get(id));
 };
@@ -558,6 +570,21 @@ async function testOneDrive(owner, outsider) {
   }
 }
 
+async function testObjectDeletion(owner, sourceId, fileId, modifiedTime, revision, enable) {
+  const remove = (expectedRevision) => trashMetadata(request("/api/sources/" + sourceId + "/meta/" + fileId, owner, {
+    method: "DELETE", contentType: "application/json",
+    body: JSON.stringify({ expectedMetaName: "100.meta", expectedModifiedTime: modifiedTime, expectedRevision }),
+  }), { params: Promise.resolve({ sourceId, fileId }) });
+  assert.equal((await remove(revision)).status, 405);
+  assert.equal((await enable()).status, 303);
+  assert.equal((await remove("stale")).status, 409);
+  assert.equal((await remove(undefined)).status, 409);
+  const result = await remove(revision);
+  assert.equal(result.status, 200, await result.clone().text());
+  assert.equal((await result.json()).metaFileId, fileId);
+  console.log("PASS object deletion permission, stale revision and conditional pair removal");
+}
+
 async function testAzure(owner, outsider) {
   const { BlobClient, BlobServiceClient, BlockBlobClient, ContainerClient } = await import("@azure/storage-blob");
   const { POST: startAzure } = await import("../app/api/sources/connect/azure/route.ts");
@@ -740,10 +767,10 @@ async function testAzure(owner, outsider) {
     sourceId = new URL(started.headers.get("location")).pathname.split("/")[2];
     const scoped = "/api/sources/" + sourceId;
     const args = { params: Promise.resolve({ sourceId }) };
-    const setup = (user, enable = false) => activateAzure(request(scoped + "/azure", user, {
+    const setup = (user, enable = false, allowDeletes = false) => activateAzure(request(scoped + "/azure", user, {
       method: "POST", contentType: "application/x-www-form-urlencoded",
       body: new URLSearchParams({ tenantId, clientId, account: "vaultfixture", container: "private-vault", prefix: "vault",
-        ...(enable ? { allowUploads: "on" } : {}) }).toString(),
+        ...(enable ? { allowUploads: "on" } : {}), ...(allowDeletes ? { allowDeletes: "on" } : {}) }).toString(),
     }), args);
     assert.equal((await setup(outsider)).status, 404);
     assert.equal(exchanges, 0);
@@ -817,6 +844,10 @@ async function testAzure(owner, outsider) {
     assert.equal((await control("cleanup", { metaFileId: tampered.metaFile.id }, "DELETE")).status, 204);
     assert.equal((await setup(owner)).status, 303);
     assert.equal((await control("meta", { ...input, opaqueId: "201" })).status, 405);
+    const sidecar = blobs.get(root + "nested/100.meta");
+    await testObjectDeletion(owner, sourceId, metaFileId, sidecar.lastModified.toISOString(), sidecar.etag, () => setup(owner, false, true));
+    assert.equal(blobs.has(root + "nested/100.meta"), false);
+    assert.equal(blobs.has(root + "nested/100"), false);
     assert.equal((await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), args)).status, 303);
     assert.equal((await openRead()).status, 404);
     console.log("PASS Azure source-specific workload federation, CORS and IAM gates, signed ranges, block resume, conditional promotion, and cleanup");
@@ -1022,9 +1053,9 @@ async function testGcs(owner, outsider) {
     sourceId = new URL(connect.headers.get("location")).pathname.split("/")[2];
     const scoped = "/api/sources/" + sourceId;
     const context = { params: Promise.resolve({ sourceId }) };
-    const setup = (user, enable = false) => activateGcs(request(scoped + "/gcs", user, {
+    const setup = (user, enable = false, allowDeletes = false) => activateGcs(request(scoped + "/gcs", user, {
       method: "POST", contentType: "application/x-www-form-urlencoded",
-      body: "projectId=customer-project&bucket=vault-fixture&prefix=vault" + (enable ? "&allowUploads=on" : ""),
+      body: "projectId=customer-project&bucket=vault-fixture&prefix=vault" + (enable ? "&allowUploads=on" : "") + (allowDeletes ? "&allowDeletes=on" : ""),
     }), context);
     assert.equal((await setup(outsider)).status, 404);
     assert.equal(exchanges, 0);
@@ -1094,6 +1125,10 @@ async function testGcs(owner, outsider) {
     assert.equal((await control("cleanup", { metaFileId: cancel.metaFile.id }, "DELETE")).status, 204);
     assert.equal((await setup(owner)).status, 303);
     assert.equal((await control("meta", { ...metadataInput, opaqueId: "201" })).status, 405);
+    const sidecar = objects.get("vault/nested/100.meta");
+    await testObjectDeletion(owner, sourceId, metaId, sidecar.updated, sidecar.generation, () => setup(owner, false, true));
+    assert.equal(objects.has("vault/nested/100.meta"), false);
+    assert.equal(objects.has("vault/nested/100"), false);
     assert.equal((await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), context)).status, 303);
     assert.equal((await openRead()).status, 404);
     console.log("PASS GCS workload federation, source isolation, generation-bound ranges, resumable upload, finalization and cancellation");
@@ -1225,9 +1260,10 @@ async function testS3Pilot(owner, outsider) {
         assert.equal(input.RoleArn, selectedRoleArn);
         assert.equal(input.DurationSeconds, 900);
         const policy = JSON.parse(input.Policy);
+        const deletion = policy.Statement[1].Action?.includes("s3:DeleteObject");
         const requestedWrites = Array.isArray(policy.Statement[1].Action);
         assert.deepEqual(policy, requestedWrites ? {
-          ...expectedPolicy, Statement: [expectedPolicy.Statement[0], { ...expectedPolicy.Statement[1], Action: writeActions }],
+          ...expectedPolicy, Statement: [expectedPolicy.Statement[0], { ...expectedPolicy.Statement[1], Action: deletion ? ["s3:GetObject", "s3:DeleteObject"] : writeActions }],
         } : expectedPolicy);
         if (acceptAnyExternalId || knownExternalIds.has(input.ExternalId)) return temporaryCredentials();
         throw denyAssumeRole();
@@ -1264,6 +1300,9 @@ async function testS3Pilot(owner, outsider) {
       }
 
       if (command instanceof GetObjectCommand) {
+        if (input.Key.endsWith(".dat")) {
+          throw Object.assign(new Error("NotFound"), { $metadata: { httpStatusCode: 404 } });
+        }
         assert.equal(input.Key, `${prefix}100.meta`);
         assert.equal(input.Range, "bytes=0-26214400");
         return {
@@ -1272,6 +1311,11 @@ async function testS3Pilot(owner, outsider) {
         };
       }
 
+      if (command instanceof PutObjectCommand) {
+        assert.ok(input.Key.startsWith(prefix));
+        assert.equal(input.IfNoneMatch, "*");
+        return {};
+      }
       if (command instanceof CreateMultipartUploadCommand) {
         if (!allowAwsWrites) throw denyAssumeRole();
         assert.ok(input.Key.startsWith(prefix));
@@ -1298,6 +1342,11 @@ async function testS3Pilot(owner, outsider) {
           committedKeys.push(input.Key);
         }
         multipart.delete(input.UploadId);
+        return {};
+      }
+      if (command instanceof DeleteObjectCommand) {
+        assert.equal(input.IfMatch, objects.get(input.Key).ETag);
+        objects.delete(input.Key);
         return {};
       }
       if (command instanceof HeadObjectCommand) {
@@ -1359,6 +1408,7 @@ async function testS3Pilot(owner, outsider) {
       region,
       prefix,
       allowUploads: false,
+      allowDeletes: false,
     });
     assert.equal(await getS3Settings(outsider.user.id, sourceId), null);
     assert.ok(assumeRoleCalls.some(({ ExternalId }) => ExternalId === sourceId));
@@ -1473,6 +1523,17 @@ async function testS3Pilot(owner, outsider) {
     assert.equal(new URL(enabledUploads.headers.get("location")).pathname, "/sources");
     assert.equal((await getS3Settings(owner.user.id, sourceId)).allowUploads, true);
     assert.equal(multipart.size, 0, "permission verification aborts its probe");
+    const { s3Connector } = await import("../lib/storage/server/s3-connector.ts");
+    const { forgetS3Access } = await import("../lib/storage/server/s3-access.ts");
+    const { createRecoveryPhrase, recoverIdentity, wrapIdentity } = await import("../lib/vault-key.ts");
+    const record = await wrapIdentity(recoverIdentity(await createRecoveryPhrase()), "test vault passphrase");
+    const settings = await getS3Settings(owner.user.id, sourceId);
+    const connector = s3Connector(sourceId, "S3 fixture", settings);
+    forgetS3Access(sourceId);
+    const beforeBackup = assumeRoleCalls.length;
+    await connector.saveVaultKey("0123456789abcdef0123456789abcdef.dat", record, AbortSignal.timeout(15000));
+    assert.deepEqual(JSON.parse(assumeRoleCalls[beforeBackup].Policy).Statement[1].Action, writeActions);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(s3Calls.at(-1).input.Body)), record);
     const checksum = createHash("sha256").update(metadataBytes).digest("base64");
     const beginUpload = async (opaqueId) => {
       const response = await uploadRequest("meta", { folderId: "root", opaqueId, encryptedMetaSize: 4, checksum });
@@ -1533,6 +1594,12 @@ async function testS3Pilot(owner, outsider) {
     assert.equal((await activate(sourceId, owner, "")).status, 303);
     assert.equal((await getS3Settings(owner.user.id, sourceId)).allowUploads, false);
     assert.equal((await partRequest(1)).status, 405);
+    objects.set(prefix + "100.meta", { ETag: '"sidecar"', LastModified: modifiedTime });
+    objects.set(prefix + "100", { ETag: '"payload"', LastModified: modifiedTime });
+    await testObjectDeletion(owner, sourceId, metaId, modifiedTime.toISOString(), '"sidecar"', () => activate(sourceId, owner, "allowDeletes=on"));
+    assert.equal(objects.has(prefix + "100.meta"), false);
+    assert.equal(objects.has(prefix + "100"), false);
+    assert.equal((await getS3Settings(owner.user.id, sourceId)).allowUploads, false);
     console.log("PASS S3 upload permission checks, signed parts, resume offsets, commit ordering, and abort");
 
     const ignoredIdResponse = await connect(owner);
@@ -1590,6 +1657,7 @@ async function testS3Pilot(owner, outsider) {
       region,
       prefix,
       allowUploads: false,
+      allowDeletes: false,
     });
     console.log("PASS Vercel OIDC workload federation, customer role chaining, and fail-closed missing token");
 
@@ -1626,27 +1694,42 @@ try {
   assert.notEqual(signInUrl.searchParams.get("access_type"), "offline");
   assert.equal(signInUrl.searchParams.get("include_granted_scopes"), "false");
 
-  const legacyAuth = betterAuth({
-    ...auth.options,
-    session: { ...auth.options.session, cookieCache: { enabled: true, maxAge: 86_400 } },
-  });
+  const { GET: verifySession } = await import("../app/api/session/verify/route.ts");
+  const { requireStorageSession } = await import("../lib/storage/server/request.ts");
   for (const expired of [false, true]) {
     const actor = await newSession();
     const signedHeaders = new Headers({ Cookie: actor.cookie });
-    const cached = await legacyAuth.api.getSession({ headers: signedHeaders, returnHeaders: true });
+    const cached = await auth.api.getSession({ headers: signedHeaders, returnHeaders: true });
     assert.equal(cached.response?.user.id, actor.user.id);
-    const sessionData = cached.headers.getSetCookie().find((cookie) => cookie.includes("session_data="));
-    assert.ok(sessionData, "legacy session state should remain cached in the browser");
+    const sessionData = cached.headers.getSetCookie().find(cookie => cookie.includes("session_data="));
+    assert.match(sessionData, /Max-Age=3600/i);
     if (expired) {
       await database.query(`UPDATE "session" SET "expiresAt" = now() - interval '1 minute' WHERE "userId" = $1`, [actor.user.id]);
     } else {
       await database.query('DELETE FROM "session" WHERE "userId" = $1', [actor.user.id]);
     }
-    signedHeaders.set("Cookie", actor.cookie + "; " + sessionData.split(";", 1)[0]);
-    assert.equal((await legacyAuth.api.getSession({ headers: signedHeaders }))?.user.id, actor.user.id);
-    assert.equal(await auth.api.getSession({ headers: signedHeaders }), null);
+    actor.cookie += "; " + sessionData.split(";", 1)[0];
+    signedHeaders.set("Cookie", actor.cookie);
+    assert.equal((await requireStorageSession(signedHeaders, false)).user.id, actor.user.id);
+    const rejected = await start(request("/api/sources/connect/google", actor, { method: "POST" }));
+    assert.equal(rejected.status, 401);
+    assert.equal(rejected.headers.get("x-vaultdrive-session"), "expired");
+    const cleared = rejected.headers.getSetCookie();
+    for (const name of ["session_token", "session_data"]) {
+      assert.ok(cleared.some(cookie => cookie.includes(name + "=") && /Max-Age=0/i.test(cookie)));
+    }
+    const verify = await verifySession(request("/api/session/verify", actor));
+    assert.equal(verify.status, 303);
+    assert.equal(verify.headers.get("location"), "/");
+    assert.ok(verify.headers.getSetCookie().some(cookie => cookie.includes("session_token=") && /Max-Age=0/i.test(cookie)));
+    const navigation = request("/api/sources/connect/google", actor, { method: "POST" });
+    navigation.headers.set("sec-fetch-mode", "navigate");
+    const redirected = await start(navigation);
+    assert.equal(redirected.status, 303);
+    assert.equal(redirected.headers.get("location"), "/");
+    assert.ok(redirected.headers.getSetCookie().some(cookie => cookie.includes("session_data=") && /Max-Age=0/i.test(cookie)));
   }
-  console.log("PASS expired and missing database sessions ignore legacy cookie cache");
+  console.log("PASS one-hour cookie cache, fresh session checks, logout and redirects for expired or deleted sessions");
 
   const owner = await newSession();
   const outsider = await newSession();
@@ -1773,6 +1856,58 @@ try {
   assert.equal((await getOwnedSource(owner.user.id, sourceId)).displayName, "Private vault");
   console.log("PASS source names, account isolation, validation, duplicate rejection and reconnect");
   assert.equal((await (await openRead()).json()).accessToken, "read-only-token");
+
+  const { GET: getVault, PUT: saveVault } = await import("../app/api/vault/route.ts");
+  const { POST: backup } = await import("../app/api/vault/backups/route.ts");
+  const { createRecoveryPhrase, recoverIdentity, wrapIdentity, unlockIdentity } = await import("../lib/vault-key.ts");
+  const identity = recoverIdentity(await createRecoveryPhrase());
+  const record = await wrapIdentity(identity, "test vault passphrase");
+  const vaultPath = id => "/api/vault?sourceId=" + id;
+  const write = (record, previous, id = sourceId) => saveVault(request(vaultPath(id), owner, {
+    method: "PUT", contentType: "application/json", body: JSON.stringify({ record, previous }),
+  }));
+  const sync = (verify = false, id = sourceId) => backup(request("/api/vault/backups?sourceId=" + id + (verify ? "&verify=1" : ""), owner, { method: "POST" }));
+  assert.equal((await getVault(request("/api/vault", owner))).status, 404);
+  assert.equal((await write({ ...record, identity }, 0)).status, 400);
+  assert.equal((await write(record, 0)).status, 200);
+  assert.equal((await write(record, 0)).status, 409);
+  assert.equal((await getVault(request(vaultPath(sourceId), outsider))).status, 404);
+  assert.deepEqual((await (await getVault(request(vaultPath(sourceId), owner))).json()).record, record);
+  const secondId = randomUUID();
+  await database.query("INSERT INTO storage_connections (id, owner_id, provider, label, root_folder_id) VALUES ($1, $2, 's3', 'Separate source', 'root')", [secondId, owner.user.id]);
+  assert.equal((await (await getVault(request(vaultPath(secondId), owner))).json()).record, null);
+  assert.equal((await write(record, 0, secondId)).status, 409);
+  const second = await wrapIdentity(recoverIdentity(await createRecoveryPhrase()), "other vault passphrase");
+  assert.equal((await write(second, 0, secondId)).status, 200);
+  assert.deepEqual((await (await getVault(request(vaultPath(secondId), owner))).json()).record, second);
+  assert.deepEqual(await (await sync()).json(), { failed: [], skipped: [] });
+  assert.equal((await database.query("SELECT count(*) FROM vault_key_backups WHERE source_id = $1", [secondId])).rows[0].count, "0");
+  assert.equal((await write({ ...record, revision: 2 }, 1, secondId)).status, 409);
+  await database.query("DELETE FROM storage_connections WHERE id = $1", [secondId]);
+  const copies = [...drive.values()].filter(item => /^[a-f0-9]{32}\.dat$/.test(item.name));
+  assert.equal(copies.length, 2);
+  assert.equal(new Set(copies.map(item => item.name)).size, 2);
+  const replacement = await wrapIdentity(identity, "new test vault passphrase", 2);
+  assert.equal((await write(replacement, 1)).status, 200);
+  assert.equal((await write(replacement, 1)).status, 409);
+  for (const response of await Promise.all([sync(), sync()])) {
+    assert.deepEqual(await response.json(), { failed: [], skipped: [] });
+  }
+  for (const copy of copies) {
+    assert.deepEqual(copy.parents, ["vaultRoot"]);
+    const envelope = JSON.parse(new TextDecoder().decode(copy.bytes));
+    assert.deepEqual(envelope, replacement);
+    assert.equal(await unlockIdentity(envelope, "new test vault passphrase"), identity);
+  }
+  const main = copies[1];
+  main.bytes = new TextEncoder().encode("invalid");
+  assert.equal((await (await sync(true)).json()).failed.length, 1);
+  assert.equal(new TextDecoder().decode(main.bytes), "invalid");
+  drive.delete(main.id);
+  assert.deepEqual(await (await sync()).json(), { failed: [], skipped: [] });
+  const recreated = [...drive.values()].find(item => item.name === main.name);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(recreated.bytes)), replacement);
+  console.log("PASS vault isolation, revision checks, two encrypted backups, rotation and retry");
 
   const removed = await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), context);
   assert.equal(removed.status, 303);

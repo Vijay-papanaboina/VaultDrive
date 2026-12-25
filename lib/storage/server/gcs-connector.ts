@@ -1,3 +1,5 @@
+import { deleteObjectPair } from "./delete-object-pair";
+import { backupBytes } from "./vault-backup";
 import { MAX_ENCRYPTED_METADATA_BYTES as MAX_METADATA_BYTES } from "@/lib/metadata-limits";
 import { createHash } from "node:crypto";
 import { gcsCorsRule } from "@/lib/storage/gcs-setup";
@@ -89,6 +91,23 @@ export function gcsConnector(sourceId: string, label: string, settings: GcsSetti
   }
 
   return {
+    async saveVaultKey(name, record, signal) {
+      if (!settings.allowUploads) throw new StorageError("Read-only source.", 403);
+      const key = prefix + name;
+      const { token } = await gcsAccess(settings, sourceId, true);
+      const existing = await gcsObject(bucket, key, token, signal);
+      const url = gcsObjectsUrl(bucket, key);
+      url.pathname = "/download" + url.pathname;
+      url.search = new URLSearchParams({ alt: "media", generation: existing?.generation ?? "0" }).toString();
+      const body = await backupBytes(record, existing ? await gcsOk(await gcsRequest(url, token, signal)) : undefined);
+      if (!body) return;
+      const upload = gcsObjectsUrl(bucket, undefined, true);
+      upload.search = new URLSearchParams({ uploadType: "media", name: key, ifGenerationMatch: existing?.generation ?? "0" }).toString();
+      const result = await gcsOk(await gcsRequest(upload, token, signal, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: new Uint8Array(body),
+      }));
+      await result.body?.cancel();
+    },
     ...gcsUploadMethods(sourceId, settings, folderPrefix, (key) => encodePath(key.slice(prefix.length))),
     async listFolders(id, signal) {
       const parent = folderPrefix(id);
@@ -176,6 +195,22 @@ export function gcsConnector(sourceId: string, label: string, settings: GcsSetti
       };
     },
     async updateMetadata() { throw new StorageError("Cloud Storage metadata editing is unavailable.", 405); },
-    async trash() { throw new StorageError("Cloud Storage Trash is unavailable.", 405); },
+    async trash(id, expected) {
+      if (!settings.allowDeletes) throw new StorageError("Cloud Storage deletion is disabled.", 405);
+      const meta = metaKey(id);
+      const signal = AbortSignal.timeout(30_000);
+      const { token } = await gcsAccess(settings, sourceId, true);
+      return deleteObjectPair(id, meta, encodePath(meta.slice(prefix.length, -5)), expected,
+        async key => {
+          const object = await gcsObject(bucket, key, token, signal);
+          return object && { revision: object.generation, modifiedTime: object.updated };
+        },
+        async (key, generation) => {
+          const url = gcsObjectsUrl(bucket, key);
+          url.searchParams.set("ifGenerationMatch", generation);
+          const response = await gcsOk(await gcsRequest(url, token, signal, { method: "DELETE" }));
+          await response.body?.cancel();
+        });
+    },
   };
 }

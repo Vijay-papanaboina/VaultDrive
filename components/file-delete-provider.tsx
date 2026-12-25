@@ -80,7 +80,7 @@ function cacheItemThumbnailUrl(item: unknown): string | undefined {
 
 export function FileDeleteProvider({ children }: { children: React.ReactNode }) {
   const { registerSensitiveCleanup } = useCrypto();
-  const { sourceId, provider } = useStorageSource();
+  const { sourceId, provider, readOnly: objectStorage, encryptedMeta } = useStorageSource();
   const { uploadItems } = useFileUpload();
   const { preview, closePreview } = useMediaPreview();
   const { removeFileSelection } = useSelection();
@@ -132,7 +132,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
   const requestDelete = useCallback((target: FileDeleteTarget) => {
     const [snapshot] = openRequest([target]);
     if (snapshot && isUploadActive(snapshot.driveFile.id)) {
-      setConfirmationError("Finish or cancel the active upload before moving this file to Trash.");
+      setConfirmationError("Finish or cancel the active upload before deleting this file.");
     }
   }, [isUploadActive, openRequest]);
 
@@ -168,6 +168,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
   useEffect(() => () => clearSensitiveState(), [clearSensitiveState]);
 
   const purgeCachedFile = useCallback(async (metaFileId: string, generation: number) => {
+    encryptedMeta.delete(metaFileId);
     const affected = queryClient.getQueryCache().getAll().filter((query) =>
       CACHE_KEYS.some(([prefix]) => query.queryKey[0] === prefix) &&
       Array.isArray(query.state.data) && query.state.data.some((item: unknown) => cacheItemMetaId(item) === metaFileId)
@@ -190,7 +191,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
       });
       if (changed) queryClient.setQueryData(query.queryKey, filtered);
     }
-  }, [queryClient]);
+  }, [queryClient, encryptedMeta]);
 
   const confirmDelete = useCallback(async () => {
     if (requestRef.current) return;
@@ -217,7 +218,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
         setProgress({ current: index + 1, total: batch.length });
         setDeletingMetaFileId(null);
         if (isUploadActive(metaFileId)) {
-          failuresForBatch.push({ target, message: "Finish or cancel the active upload before moving this file to Trash." });
+          failuresForBatch.push({ target, message: "Finish or cancel the active upload before deleting this file." });
           continue;
         }
 
@@ -229,7 +230,7 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
           );
         } catch (error) {
           if (generation !== generationRef.current || controller.signal.aborted) break;
-          failuresForBatch.push({ target, message: errorMessage(error, "Could not move this file pair to Trash.") });
+          failuresForBatch.push({ target, message: errorMessage(error, "Could not delete this file pair.") });
           setDeletingMetaFileId(null);
           continue;
         }
@@ -240,11 +241,11 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
         nextDeletedIds.add(metaFileId);
         deletedIdsRef.current = nextDeletedIds;
         setDeletedMetaFileIds(nextDeletedIds);
-        try { removeFileSelection(metaFileId); } catch { /* Drive Trash already succeeded. */ }
-        try { await purgeCachedFile(metaFileId, generation); } catch { /* Drive Trash already succeeded. */ }
+        try { removeFileSelection(metaFileId); } catch { /* Deletion already succeeded. */ }
+        try { await purgeCachedFile(metaFileId, generation); } catch { /* Deletion already succeeded. */ }
         if (generation !== generationRef.current) break;
         if (previewMetaFileIdRef.current === metaFileId) {
-          try { await closePreview(); } catch { /* Drive Trash already succeeded. */ }
+          try { await closePreview(); } catch { /* Deletion already succeeded. */ }
         }
         if (generation !== generationRef.current) break;
         setDeletingMetaFileId(null);
@@ -257,9 +258,9 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
         setTargetList(failedTargets);
         if (!isBulkRequest && batch.length === 1) setConfirmationError(failuresForBatch[0].message);
         else {
-          const moved = successIds.length === 1 ? "1 file pair was moved" : `${successIds.length} file pairs were moved`;
+          const moved = successIds.length === 1 ? "1 file pair was deleted" : `${successIds.length} file pairs were deleted`;
           const left = failuresForBatch.length === 1 ? "1 file pair remains" : `${failuresForBatch.length} file pairs remain`;
-          setConfirmationError(`${moved} to Trash. ${left} and can be retried.`);
+          setConfirmationError(`${moved}. ${left} and can be retried.`);
         }
       } else {
         setTargetList([]);
@@ -299,10 +300,12 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-foreground">
               <Trash2 className="h-5 w-5 text-destructive" />
-              {bulk ? `Move ${targets.length} ${targets.length === 1 ? "remaining file pair" : "remaining file pairs"} to Trash?` : "Move file pair to Trash?"}
+              {objectStorage ? (bulk ? `Delete ${targets.length} file pairs?` : "Delete file pair?") : bulk ? `Move ${targets.length} ${targets.length === 1 ? "remaining file pair" : "remaining file pairs"} to Trash?` : "Move file pair to Trash?"}
             </DialogTitle>
             <DialogDescription className="text-muted-foreground text-xs leading-normal">
-              {bulk ? `For each pair, both the encrypted .meta file and its paired payload will move to ${provider === "dropbox" ? "Dropbox deleted files" : provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.` : `Both the encrypted metadata and its paired original will move to ${provider === "dropbox" ? "Dropbox deleted files" : provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.`}
+              {objectStorage
+                ? "This deletes the encrypted payload and its .meta file from storage. Recovery depends on your provider’s retention settings."
+                : `Both files will move to ${provider === "dropbox" ? "Dropbox deleted files" : provider === "onedrive" ? "the OneDrive recycle bin" : "Google Drive Trash"}, where they can be restored.`}
             </DialogDescription>
           </DialogHeader>
 
@@ -314,7 +317,10 @@ export function FileDeleteProvider({ children }: { children: React.ReactNode }) 
             <Button variant="ghost" onClick={dismissDelete} disabled={isProcessing}>Cancel</Button>
             <Button variant="destructive" onClick={() => void confirmDelete()} disabled={isProcessing || !confirmationTarget}>
               {isProcessing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              {isProcessing ? progress && progress.total > 1 ? `Moving ${progress.current} of ${progress.total} to Trash` : "Moving to Trash" : failures.length && bulk ? `Retry ${targets.length} remaining ${targets.length === 1 ? "pair" : "pairs"}` : bulk ? `Move ${targets.length} ${targets.length === 1 ? "pair" : "pairs"} to Trash` : "Move both to Trash"}
+              {isProcessing
+                ? `Deleting${progress && progress.total > 1 ? ` ${progress.current} of ${progress.total}` : ""}…`
+                : failures.length && bulk ? `Retry ${targets.length} remaining`
+                  : objectStorage ? (bulk ? "Delete selected" : "Delete both") : "Move to Trash"}
             </Button>
           </div>
         </DialogContent>

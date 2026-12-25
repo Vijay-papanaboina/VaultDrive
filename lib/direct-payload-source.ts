@@ -1,5 +1,6 @@
 "use client";
 
+import { sessionFetch } from "./session-fetch.ts";
 import { dropboxDownloadUrl } from "@/lib/dropbox-transfer";
 import { oneDriveUrl } from "@/lib/onedrive-url";
 import { azureBlobUrl } from "@/lib/direct-azure-upload";
@@ -442,12 +443,12 @@ export function createDirectPayloadSource(
     const pending = (async () => {
       let response: Response;
       try {
-        response = await fetchImpl(sessionUrl, {
+        response = await sessionFetch(sessionUrl, {
           method: "POST",
           credentials: "same-origin",
           cache: "no-store",
           signal: lifetimeSignal,
-        });
+        }, fetchImpl);
       } catch {
         if (closed || lifetimeSignal.aborted) throw abortError();
         throw new PayloadTransportError("Could not create a direct download session.");
@@ -547,9 +548,9 @@ export function createDirectPayloadSource(
     const send = async () => {
       if (relayDropbox && range && currentSession.transport === "dropbox") {
         headers.set("X-VaultDrive-Revision", currentSession.revision);
-        return fetchImpl(sessionUrl, {
+        return sessionFetch(sessionUrl, {
           method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal, headers,
-        });
+        }, fetchImpl);
       }
       return fetchImpl(currentSession.downloadUri, {
         headers, credentials: "omit", mode: "cors", referrerPolicy: "no-referrer",

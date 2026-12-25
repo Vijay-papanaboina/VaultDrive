@@ -1,3 +1,4 @@
+import { backupBytes } from "./vault-backup";
 import { readBoundedRequestBody } from "@/lib/bounded-request-body";
 import { DROPBOX_CHUNK_BYTES, dropboxDownloadUrl } from "@/lib/dropbox-transfer";
 import type { StorageConnection } from "./connections";
@@ -17,6 +18,19 @@ export function dropboxConnector(source: StorageConnection): StorageConnector {
   };
 
   return {
+    async saveVaultKey(name, record, signal) {
+      const { selected } = await api.folder("root", signal);
+      const path = selected.path_lower + "/" + name;
+      const existing = await api.find(path);
+      if (existing && existing[".tag"] !== "file") throw new StorageError("Invalid backup.", 409);
+      const body = await backupBytes(record, existing
+        ? await api.call("download", { path: "rev:" + existing.rev }, signal, new Uint8Array()) : undefined);
+      if (!body) return;
+      const result = await api.call("upload", {
+        path, mode: existing ? { ".tag": "update", update: existing.rev } : "add", autorename: false, strict_conflict: true,
+      }, signal, body);
+      await result.body?.cancel();
+    },
     ...dropboxUploads(source, api),
     async listFolders(id, signal) {
       return (await api.children(id, signal)).filter(item => item[".tag"] === "folder")

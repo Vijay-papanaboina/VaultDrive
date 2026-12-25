@@ -2,13 +2,13 @@
 
 VaultDrive is a client-side encrypted file browser for Google Drive, OneDrive, Dropbox, Amazon S3, Google Cloud Storage, and Azure Blob Storage. File contents and metadata are end-to-end encrypted using `age-encryption`.
 
-All sensitive cryptographic operations, including passphrase-derived key creation and data decryption, occur strictly client-side in the browser. Encrypted payload downloads go directly to the browser. Dropbox uploads use a bounded server relay for encrypted chunks. The Next.js backend handles authentication, small control requests, and bounded metadata operations. It never sees your unencrypted data or encryption key.
+All sensitive cryptographic operations, including vault key generation and wrapping and data decryption, occur strictly client-side in the browser. Encrypted payload downloads go directly to the browser. Dropbox uploads use a bounded server relay for encrypted chunks. The Next.js backend handles authentication, small control requests, and bounded metadata operations. It never sees your unencrypted data or encryption key.
 
 ## Core Features
 
-- **Storage Sources**: Connect a Google Drive, OneDrive, or Dropbox folder, Amazon S3 bucket, Google Cloud Storage bucket, or Azure Blob container from Sources. Bucket uploads are enabled per connection. Use **Rename source** in the Sources menu or edit the name in bucket settings. Names are unique per account and leave the storage path intact.
-- **End-to-End Encryption**: Files and their metadata (stored as encrypted `.meta` ZIP archives) are encrypted using `age-encryption`. The passphrase you provide never leaves your browser; it derives an in-memory X25519 identity key.
-- **Passphrase Gating**: A secure modal blocks access until a passphrase is entered. The passphrase derives an in-memory age identity; it is not pre-validated, and incorrect-key errors surface when metadata or payloads are decrypted.
+- **Storage Sources**: Connect a Google Drive, OneDrive, or Dropbox folder, Amazon S3 bucket, Google Cloud Storage bucket, or Azure Blob container from Sources. Bucket uploads and deletion are separate permissions per connection. Use **Rename source** in the Sources menu or edit the name in bucket settings. Names are unique per account and leave the storage path intact.
+- **End-to-End Encryption**: Files and their metadata (stored as encrypted `.meta` ZIP archives) are encrypted using `age-encryption`. Each account uses a random X25519 age identity. A separate passphrase-derived key protects that identity.
+- **Passphrase Gating**: VaultDrive authenticates the encrypted identity before opening files. Create a vault, confirm your 24 recovery words and choose a passphrase of at least 12 characters.
 - **Global, Local, and Recursive Search**:
   - **In-Folder Search**: Real-time filtering within the current directory with space-insensitive matching.
   - **Recursive Folder Search**: Open any folder in recursive search mode to crawl its subfolders, aggregate `.meta` files, and browse the entire subtree in one view.
@@ -21,8 +21,9 @@ All sensitive cryptographic operations, including passphrase-derived key creatio
 - **Browser Downloads**: From the selection toolbar, choose between exporting `files.txt` or fetching encrypted payloads directly from the connected provider, decrypting, and saving the selected originals in the browser. Individual and selected-file downloads share configurable limits, defaulting to three active files and four ordered range requests per file, with per-file pause and resume controls. Paused files retain their progress and free a slot for waiting downloads. Recoverable read interruptions can Continue from the committed offset; write or integrity failures require discard and restart. Google Drive uses a short-lived read-only token. OneDrive and Dropbox use temporary download URLs. Bucket reads use short-lived signed GET URLs bound to an object revision. The browser holds these capabilities in memory.
 - **Streaming Media Preview**: MP4 previews fetch encrypted ranges directly from the connected provider and decrypt authenticated age records into MP4Box/MSE. Optional disk caching stores encrypted MP4 ranges; the normal MP4 path does not write plaintext to disk. Native/fallback formats use a direct encrypted stream and temporary plaintext browser storage where needed. Unsupported formats fall back to Download.
 - **Image, Audio, and PDF Previews**: The browser downloads and decrypts the full file in memory before opening PhotoSwipe, native audio controls, or the self-hosted PDF.js viewer. Set preview size limits in Download and preview settings. The defaults are 25 MiB for images, 100 MiB for audio, and 50 MiB for PDFs.
-- **Encrypted Uploads**: The browser sends encrypted payloads and metadata directly to Drive or Cloud Storage resumable sessions, S3 multipart sessions, or Azure block uploads. For Dropbox, the server forwards 4 MiB encrypted chunks to a resumable upload session and keeps the access token private. The encrypted payload limit is 350 GiB. Browser retry state lives only in memory and is cleared by reload, reopening, or vault lock.
+- **Encrypted Uploads**: The browser sends encrypted payloads and metadata directly to Drive or Cloud Storage resumable sessions, S3 multipart sessions, or Azure block uploads. For Dropbox, the server forwards 4 MiB encrypted chunks to a resumable upload session and keeps the access token private. The encrypted payload limit is 350 GiB. Close the upload window to continue in the background. Once the payload session is ready, use **Transfers** to pause, resume or retry without picking the file again. The file reference and retry state stay in memory until completion, cancellation, leaving the source, reload or vault lock.
 - **Encrypted Metadata Editing**: Edit the fields stored in `details.json` or the thumbnail. A separate confirmed Trash action moves the verified pair to Google Drive Trash, the OneDrive recycle bin, or Dropbox deleted files, including from a multi-selection.
+- **Object deletion**: In **Sources → Storage permissions**, enable **Allow file deletion** for S3, Google Cloud Storage or Azure Blob. S3 requires `s3:DeleteObject` on the configured prefix. Google Cloud requires `storage.objects.delete` and Azure requires blob delete permission. VaultDrive checks both objects and deletes the payload before its metadata using conditional requests. Recovery depends on provider retention settings.
 - **Modern UI/UX**: Built with Tailwind CSS v4 and Base UI, featuring custom scrollbars, micro-animations, and a highly polished dark mode.
 
 ## Tech Stack
@@ -84,7 +85,17 @@ Use Node.js 22.18 or newer for the app and local preview tests.
    ```
    The first development run or production build downloads and verifies the pinned Mozilla PDF.js generic viewer release. The app serves the resulting assets locally from `public/pdf-viewer`.
 
-5. Open [http://localhost:3000](http://localhost:3000) to sign in. From Sources, choose **Connect storage**, select **Google Drive**, authorize the connection, and pick an existing VaultDrive folder or My Drive. Existing files stay in Drive and use the same VaultDrive passphrase.
+5. Open [http://localhost:3000](http://localhost:3000) to sign in. From Sources, choose **Connect storage**, select **Google Drive**, authorize the connection, and pick an existing VaultDrive folder or My Drive. Open a source to create or restore the vault. Files encrypted with a previous identity cannot be opened by a new vault.
+
+### Vault keys and recovery
+
+Each connection has its own vault, passphrase, recovery words and encrypted key record in PostgreSQL. On unlock and passphrase change, VaultDrive syncs two encrypted files only to that connection's root, using two stable, opaque 32-character filenames with a `.dat` extension. Read-only sources are skipped. Use **Vault key and backups** to verify copies and export an offline key file.
+
+Migration 010 archives the previous account-wide encrypted record. To keep opening files encrypted with that key, import its exported key file or a matching source backup into the intended connection before creating a new vault. A key can belong to only one active connection per account. Disconnecting a source removes its database record. Export the key before disconnecting a read-only source.
+
+Keep the 24 recovery words offline. They grant access to the entire vault. Use **Use recovery phrase** to restore the identity with a new passphrase. If the database record is missing, you can also import a key file from a source or offline export and unlock it with its passphrase.
+
+A passphrase change rewraps the same identity. Old copies remain usable with their old passphrases. The new architecture has no email-derived key fallback. Keep any earlier files and keys separately.
 
 ### Verification
 

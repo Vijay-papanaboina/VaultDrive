@@ -1,6 +1,8 @@
 "use client";
 
+import { sessionFetch } from "@/lib/session-fetch";
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { MetaDetails } from "@/types";
 import { encryptMetaZip } from "@/lib/crypto";
 import {
@@ -93,14 +95,15 @@ interface NewUpload {
   payloadName: string;
   opaqueId?: string;
   details: MetaDetails;
-  thumbnailBytes: Uint8Array | null;
+  thumbnail: File | null;
   thumbnailFilename: string | null;
 }
 
 interface FileUploadContextValue {
   uploadItems: Record<string, UploadItem>;
   startUpload(input: NewUpload, onStarted?: (id: string) => void): Promise<void>;
-  resumeUpload(id: string, file: File): Promise<void>;
+  pauseUpload(id: string): void;
+  resumeUpload(id: string): Promise<void>;
   cancelUpload(id: string): Promise<void>;
   clearUploadHistory(): void;
 }
@@ -172,7 +175,7 @@ async function finalizeLegacyPayload(sourceId: string, metaFileId: string, paylo
   const body = JSON.stringify({ metaFileId, payloadFileId });
   for (let attempt = 0; attempt < FINALIZATION_ATTEMPTS; attempt++) {
     try {
-      const response = await fetch(storageApiPath(sourceId, "upload/complete"), {
+      const response = await sessionFetch(storageApiPath(sourceId, "upload/complete"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body,
@@ -195,7 +198,7 @@ async function finalizeCloudPayload(
   payloadFileId: string,
   signal: AbortSignal,
 ): Promise<void> {
-  const response = await fetch(storageApiPath(sourceId, "upload/complete"), {
+  const response = await sessionFetch(storageApiPath(sourceId, "upload/complete"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ metaFileId, payloadFileId }),
@@ -270,6 +273,7 @@ async function uploadEncryptedMetaS3(
 export function FileUploadProvider({ children }: { children: React.ReactNode }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
   const { sourceId, provider } = useStorageSource();
+  const queryClient = useQueryClient();
   const [uploadItems, setUploadItemsState] = useState<Record<string, UploadItem>>({});
   const uploadItemsRef = useRef<Record<string, UploadItem>>({});
   const setUploadItems = useCallback((update: Record<string, UploadItem> | ((previous: Record<string, UploadItem>) => Record<string, UploadItem>)) => {
@@ -278,6 +282,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     setUploadItemsState(next);
   }, []);
   const sessionsRef = useRef<Record<string, UploadSession>>({});
+  const filesRef = useRef(new Map<string, File>());
   const controllersRef = useRef(new Map<string, AbortController>());
   const setupControllersRef = useRef(new Map<string, AbortController>());
   const cleanupControllersRef = useRef(new Map<string, AbortController>());
@@ -306,6 +311,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     readersRef.current.forEach((reader) => void reader.cancel().catch(() => undefined));
     readersRef.current.clear();
     sessionsRef.current = {};
+    filesRef.current.clear();
     setUploadItems({});
   }, [setUploadItems]);
 
@@ -343,7 +349,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
           method: "DELETE", signal: controller.signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
         }).catch(() => undefined);
       }
-      const response = await fetch(storageApiPath(target.sourceId, "upload/cleanup"), {
+      const response = await sessionFetch(storageApiPath(target.sourceId, "upload/cleanup"), {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -409,7 +415,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         ensureCurrent();
         if (state.transport === "onedrive" && response.status === 404) {
           // OneDrive closes the session immediately after accepting the final fragment.
-          const status = await fetch(storageApiPath(state.sourceId, "upload/status"), {
+          const status = await sessionFetch(storageApiPath(state.sourceId, "upload/status"), {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ metaFileId: state.metaFileId }), signal: requestSignal,
           });
@@ -430,7 +436,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       const blockProvider = state.transport === "azure" ? "Azure Blob Storage" : "Amazon S3";
       const queryBlockStatus = async () => {
         if (!isBlockUpload(state)) throw new UploadProtocolError("Block upload state is invalid.");
-        const response = await fetch(storageApiPath(state.sourceId, "upload/status"), {
+        const response = await sessionFetch(storageApiPath(state.sourceId, "upload/status"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ metaFileId: state.metaFileId }),
@@ -463,7 +469,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
           ensureCurrent();
           updateItem(id, { stage: attempts ? "retrying" : "uploading", bytesUploaded: chunkStart });
           try {
-            const signedResponse = await fetch(storageApiPath(state.sourceId, "upload/part"), {
+            const signedResponse = await sessionFetch(storageApiPath(state.sourceId, "upload/part"), {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ metaFileId: state.metaFileId, partNumber, checksum }),
@@ -639,15 +645,18 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         ensureCurrent();
       }
       delete sessionsRef.current[id];
+      filesRef.current.delete(id);
       ensureCurrent();
       remoteTargetsRef.current.delete(id);
       updateItem(id, { stage: "complete", bytesUploaded: offset, resumable: false });
+      void queryClient.invalidateQueries({ queryKey: ["meta-list", state.folderId] });
     } catch (error) {
       const message = uploadErrorMessage(error, state.bytesUploaded >= state.encryptedSize, state.transport);
       const aborted = controller.signal.aborted || parentSignal?.aborted === true;
       if (generation === sensitiveGenerationRef.current) {
         updateItem(id, { stage: aborted ? "paused" : "failed", error: aborted ? "Upload paused." : message, resumable: true });
       }
+      if (aborted) throw new DOMException("Upload paused", "AbortError");
       throw new Error(message);
     } finally {
       if (reader) {
@@ -659,7 +668,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
         controllersRef.current.delete(id);
       }
     }
-  }, [updateItem]);
+  }, [queryClient, updateItem]);
 
   const startUpload = useCallback(async (input: NewUpload, onStarted?: (id: string) => void) => {
     const generation = sensitiveGenerationRef.current;
@@ -697,11 +706,13 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       ensureCurrent();
       const encryptedSize = encryptedPayloadSize(input.file, input.payloadName, context);
       updateItem(id, { stage: "meta", encryptedSize });
-      const encryptedMeta = await encryptMetaZip(identity, { details: input.details, thumbnailBytes: input.thumbnailBytes, thumbnailFilename: input.thumbnailFilename });
+      const thumbnailBytes = input.thumbnail ? new Uint8Array(await input.thumbnail.arrayBuffer()) : null;
+      ensureCurrent();
+      const encryptedMeta = await encryptMetaZip(identity, { details: input.details, thumbnailBytes, thumbnailFilename: input.thumbnailFilename });
       ensureCurrent();
       const metadataChecksum = provider === "s3" ? await sha256Base64(encryptedMeta) : undefined;
       ensureCurrent();
-      const metaResponse = await fetch(storageApiPath(sourceId, "upload/meta"), {
+      const metaResponse = await sessionFetch(storageApiPath(sourceId, "upload/meta"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -764,7 +775,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
       ensureCurrent();
 
-      const metaCompleteResponse = await fetch(storageApiPath(sourceId, "upload/meta-complete"), {
+      const metaCompleteResponse = await sessionFetch(storageApiPath(sourceId, "upload/meta-complete"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ metaFileId: createdMetaFileId }),
@@ -773,7 +784,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       ensureCurrent();
       if (!metaCompleteResponse.ok) throw new Error(await responseMessage(metaCompleteResponse));
 
-      const sessionResponse = await fetch(storageApiPath(sourceId, "upload/session"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metaFileId: createdMetaFileId, encryptedSize }), signal: setupController.signal });
+      const sessionResponse = await sessionFetch(storageApiPath(sourceId, "upload/session"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metaFileId: createdMetaFileId, encryptedSize }), signal: setupController.signal });
       ensureCurrent();
       if (!sessionResponse.ok) throw new Error(await responseMessage(sessionResponse));
       const session = await sessionResponse.json() as {
@@ -829,6 +840,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
       ensureCurrent();
       sessionsRef.current[id] = state;
+      filesRef.current.set(id, input.file);
       sessionReady = true;
       updateItem(id, { stage: "encrypting", metaFileId: state.metaFileId, payloadFileId: state.payloadFileId, resumable: true });
       await uploadPayload(id, input.file, input.payloadName, context, state, generation, setupController.signal);
@@ -861,7 +873,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
                 error: `${message} Remote cleanup failed; retry cancellation later.`,
                 metaFileId: target?.metaFileId,
                 payloadFileId: target?.payloadFileId,
-                resumable: true,
+                resumable: false,
               });
             } else {
               updateItem(id, {
@@ -884,7 +896,13 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     }
   }, [cleanupRemoteTarget, provider, setUploadItems, updateItem, uploadPayload, sourceId]);
 
-  const resumeUpload = useCallback(async (id: string, file: File) => {
+  const pauseUpload = useCallback((id: string) => {
+    const item = uploadItemsRef.current[id];
+    if (!item?.resumable || item.stage === "finalizing") return;
+    controllersRef.current.get(id)?.abort();
+  }, []);
+
+  const resumeUpload = useCallback(async (id: string) => {
     if (setupControllersRef.current.has(id) || controllersRef.current.has(id)) {
       throw new Error("This upload is already active.");
     }
@@ -897,7 +915,8 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
       const identity = getPassphraseRef.current();
       const state = sessionsRef.current[id];
-      if (!identity || !state) throw new Error("This upload can no longer be resumed.");
+      const file = filesRef.current.get(id);
+      if (!identity || !state || !file) throw new Error("This upload can no longer be resumed.");
       if (!isSameSource(file, state.descriptor)) throw new Error("Choose the same original file to resume this upload.");
       const context = await unsealUploadContext(identity, state.context);
       if (generation !== sensitiveGenerationRef.current || setupController.signal.aborted) {
@@ -919,7 +938,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     setupControllersRef.current.get(id)?.abort();
     controllersRef.current.get(id)?.abort();
     const state = sessionsRef.current[id];
-    const item = uploadItems[id];
+    const item = uploadItemsRef.current[id];
     const target = remoteTargetsRef.current.get(id) ?? (state
       ? { sourceId: state.sourceId, metaFileId: state.metaFileId, payloadFileId: state.payloadFileId }
       : item?.metaFileId
@@ -943,13 +962,14 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
     }
     if (generation !== sensitiveGenerationRef.current) return;
+    filesRef.current.delete(id);
     if (state) {
       delete sessionsRef.current[id];
       remoteTargetsRef.current.delete(id);
     }
     setUploadItems((previous) => { const next = { ...previous }; delete next[id]; return next; });
     if (!hasRunner()) cancelRequestedRef.current.delete(id);
-  }, [setUploadItems, updateItem, uploadItems, cleanupRemoteTarget, sourceId]);
+  }, [setUploadItems, updateItem, cleanupRemoteTarget, sourceId]);
 
   const clearUploadHistory = useCallback(() => {
     const runningIds = new Set([
@@ -958,19 +978,20 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       ...cleanupControllersRef.current.keys(),
     ]);
     const clearableIds = Object.values(uploadItemsRef.current)
-      .filter((item) => (item.stage === "complete" || item.stage === "failed") && !runningIds.has(item.id))
+      .filter((item) => (item.stage === "complete" || item.stage === "failed") && !item.resumable && !remoteTargetsRef.current.has(item.id) && !runningIds.has(item.id))
       .map((item) => item.id);
     if (clearableIds.length === 0) return;
 
     for (const id of clearableIds) {
       delete sessionsRef.current[id];
+      filesRef.current.delete(id);
       remoteTargetsRef.current.delete(id);
     }
     const ids = new Set(clearableIds);
     setUploadItems((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !ids.has(id))));
   }, [setUploadItems]);
 
-  return <FileUploadContext.Provider value={{ uploadItems, startUpload, resumeUpload, cancelUpload, clearUploadHistory }}>{children}</FileUploadContext.Provider>;
+  return <FileUploadContext.Provider value={{ uploadItems, startUpload, pauseUpload, resumeUpload, cancelUpload, clearUploadHistory }}>{children}</FileUploadContext.Provider>;
 }
 
 export function useFileUpload() {

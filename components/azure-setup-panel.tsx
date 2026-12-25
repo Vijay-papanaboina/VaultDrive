@@ -10,13 +10,14 @@ interface Props {
   sourceId: string;
   trust: { issuer: string; subject: string } | null;
   origin: string;
-  settings: { account: string; container: string; prefix: string } | null;
+  settings: { account: string; container: string; prefix: string; allowDeletes: boolean } | null;
   initialAllowUploads: boolean;
 }
 
 export function AzureSetupPanel({ sourceId, trust, origin, settings, initialAllowUploads }: Props) {
   const [account, setAccount] = useState(settings?.account ?? "");
   const [container, setContainer] = useState(settings?.container ?? "");
+  const [allowDeletes, setAllowDeletes] = useState(settings?.allowDeletes ?? false);
   const [allowUploads, setAllowUploads] = useState(initialAllowUploads);
   const [mode, setMode] = useState<"portal" | "cli">("portal");
   const accountName = AZURE_ACCOUNT.test(account.trim()) ? account.trim() : "<STORAGE_ACCOUNT>";
@@ -52,6 +53,10 @@ export function AzureSetupPanel({ sourceId, trust, origin, settings, initialAllo
           <input type="checkbox" name="allowUploads" checked={allowUploads} onChange={(e) => setAllowUploads(e.target.checked)} />
           Allow encrypted uploads
         </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" name="allowDeletes" checked={allowDeletes} onChange={e => setAllowDeletes(e.target.checked)} />
+          Allow file deletion. Deleted pairs may be unrecoverable.
+        </label>
       </section>
 
       {trust && (
@@ -70,13 +75,18 @@ export function AzureSetupPanel({ sourceId, trust, origin, settings, initialAllo
           <p className="text-sm text-muted-foreground">
             Use a private container in a public-cloud storage account with a reachable Blob HTTPS endpoint. Grant the roles to the managed identity for this connection.
           </p>
+          <p className="text-sm text-muted-foreground">
+            Storage Blob Data Contributor grants blob read and delete access at the container scope.
+            {allowDeletes ? " Assign it to the connection’s managed identity before saving." : " Enable Allow file deletion to show the write grant."}
+            {" "}Deletion runs on the server and needs no browser DELETE rule.
+          </p>
           {mode === "portal" ? (
             <>
               <ol className="list-decimal space-y-2 pl-5 text-sm">
                 <li>Create the user-assigned managed identity <code>{identity}</code>. Use the tenant ID and client ID from its Overview page.</li>
                 <li>In the identity&apos;s Federated credentials page, choose Other issuer. Enter the exact issuer, subject, and audience below. Use the Azure CLI tab if the portal cannot edit the audience.</li>
                 <li>At the storage account scope, assign <strong>Storage Blob Delegator</strong>.</li>
-                <li>At the container scope, assign <strong>Storage Blob Data Reader</strong>{allowUploads && <> and <strong>Storage Blob Data Contributor</strong></>}.</li>
+                <li>At the container scope, assign <strong>Storage Blob Data Reader</strong>{(allowUploads || allowDeletes) && <> and <strong>Storage Blob Data Contributor</strong></>}.</li>
                 <li>In the storage account&apos;s Resource sharing (CORS) page, add the settings below to the Blob service.</li>
               </ol>
               <SetupSnippet title="Federated credential values" value={JSON.stringify({ ...trust, audiences: [audience] }, null, 2)} />
@@ -102,7 +112,7 @@ export function AzureSetupPanel({ sourceId, trust, origin, settings, initialAllo
 az role assignment create --assignee-object-id '<IDENTITY_PRINCIPAL_ID>' \\
   --assignee-principal-type ServicePrincipal --role 'Storage Blob Data Reader' \\
   --scope '${scope}/blobServices/default/containers/${containerName}'`} />
-              {allowUploads && <SetupSnippet title="Grant upload access" value={`az role assignment create --assignee-object-id '<IDENTITY_PRINCIPAL_ID>' \\
+              {(allowUploads || allowDeletes) && <SetupSnippet title={allowDeletes ? "Grant container access for deletion" : "Grant write access"} value={`az role assignment create --assignee-object-id '<IDENTITY_PRINCIPAL_ID>' \\
   --assignee-principal-type ServicePrincipal --role 'Storage Blob Data Contributor' \\
   --scope '${scope}/blobServices/default/containers/${containerName}'`} />}
               <p className="text-sm text-muted-foreground">If the origin already has a rule, update that rule in the portal so Azure uses the intended allowed and exposed headers.</p>
@@ -115,7 +125,7 @@ az role assignment create --assignee-object-id '<IDENTITY_PRINCIPAL_ID>' \\
         </section>
       )}
 
-      <Button type="submit" disabled={!trust && !settings}>{settings ? "Save upload settings" : "Verify and connect"}</Button>
+      <Button type="submit" disabled={!trust && !settings}>{settings ? "Save permissions" : "Verify and connect"}</Button>
     </form>
   );
 }

@@ -13,7 +13,6 @@ interface UploadModalProps {
   folderId: string;
   open: boolean;
   onOpenChange(open: boolean): void;
-  onUploaded(): void;
 }
 
 function fileSize(bytes: number): string {
@@ -45,9 +44,10 @@ function uploadPercent(item: UploadItem): number {
   return item.stage === "meta" ? 8 : item.stage === "preparing" ? 3 : 0;
 }
 
-export function UploadModal({ folderId, open, onOpenChange, onUploaded }: UploadModalProps) {
+export function UploadModal({ folderId, open, onOpenChange }: UploadModalProps) {
   const { startUpload, resumeUpload, uploadItems } = useFileUpload();
   const { registerSensitiveCleanup } = useCrypto();
+  const operationRef = useRef(0);
   const originalRef = useRef<HTMLInputElement>(null);
   const thumbnailRef = useRef<HTMLInputElement>(null);
   const [original, setOriginal] = useState<File | null>(null);
@@ -76,6 +76,7 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
   }, []);
 
   const clearSensitiveState = useCallback(() => {
+    operationRef.current++;
     setOriginal(null);
     setThumbnail(null);
     setName("");
@@ -92,6 +93,7 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
     onOpenChange(false);
   }, [clearNativeFileInputs, onOpenChange]);
 
+  useEffect(() => () => { operationRef.current++; }, []);
   useEffect(() => registerSensitiveCleanup(clearSensitiveState), [clearSensitiveState, registerSensitiveCleanup]);
 
   function clearFormAfterSuccess() {
@@ -109,7 +111,10 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
   }
 
   function closeModal() {
-    if (isUploadActive) return;
+    if (isUploadActive || currentUpload?.resumable) {
+      clearSensitiveState();
+      return;
+    }
     setUploadId(null);
     setShowSuccess(false);
     onOpenChange(false);
@@ -159,12 +164,12 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
       setError(cause instanceof Error ? cause.message : "Extra metadata is not valid JSON.");
       return;
     }
+    const operation = ++operationRef.current;
     setSubmitting(true);
     setError(null);
     setShowSuccess(false);
     setUploadId(null);
     try {
-      const thumbnailBytes = thumbnail ? new Uint8Array(await thumbnail.arrayBuffer()) : null;
       await startUpload({
         folderId, file: original, payloadName: chosenName, opaqueId: chosenFileId || undefined,
         details: {
@@ -173,15 +178,14 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
           ...(date.trim() ? { date: date.trim() } : {}),
           extra,
         },
-        thumbnailBytes,
-        thumbnailFilename: thumbnailBytes ? (thumbnailName.trim() || thumbnail?.name || "thumbnail.webp") : null,
+        thumbnail,
+        thumbnailFilename: thumbnail ? (thumbnailName.trim() || thumbnail.name) : null,
       }, setUploadId);
-      onUploaded();
-      clearFormAfterSuccess();
+      if (operation === operationRef.current) clearFormAfterSuccess();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Upload could not start.");
+      if (operation === operationRef.current) setError(cause instanceof Error ? cause.message : "Upload could not start.");
     } finally {
-      setSubmitting(false);
+      if (operation === operationRef.current) setSubmitting(false);
     }
   }
 
@@ -191,19 +195,21 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
       setError("Choose the same original file to resume this upload.");
       return;
     }
+    const operation = ++operationRef.current;
     setSubmitting(true);
     setError(null);
     setShowSuccess(false);
     try {
-      await resumeUpload(currentUpload.id, original);
-      onUploaded();
-      clearFormAfterSuccess();
+      await resumeUpload(currentUpload.id);
+      if (operation === operationRef.current) clearFormAfterSuccess();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Upload could not resume.");
+      if (operation === operationRef.current) setError(cause instanceof Error ? cause.message : "Upload could not resume.");
     } finally {
-      setSubmitting(false);
+      if (operation === operationRef.current) setSubmitting(false);
     }
   }
+
+  const pickerClass = "flex w-full items-center gap-3 rounded-xl border border-dashed border-emerald-500/35 bg-emerald-500/5 p-4 text-left hover:border-emerald-400/60 hover:bg-emerald-500/10 disabled:cursor-not-allowed disabled:opacity-60";
 
   return (
     <Dialog open={open} onOpenChange={(next) => {
@@ -221,7 +227,7 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
 
         <div className="mt-3 space-y-4">
           <input ref={originalRef} type="file" disabled={isUploadActive} className="hidden" onChange={(event) => pickOriginal(event.target.files?.[0])} />
-          <button type="button" disabled={isUploadActive} onClick={() => originalRef.current?.click()} className="flex w-full items-center gap-3 rounded-xl border border-dashed border-emerald-500/35 bg-emerald-500/5 p-4 text-left hover:border-emerald-400/60 hover:bg-emerald-500/10 disabled:cursor-not-allowed disabled:opacity-60">
+          <button type="button" disabled={isUploadActive} onClick={() => originalRef.current?.click()} className={pickerClass}>
             <span className="rounded-lg bg-emerald-400/10 p-2"><FileUp className="h-5 w-5 text-emerald-400" /></span>
             <span className="min-w-0"><span className="block text-sm font-medium">{original ? original.name : "Choose original file"}</span><span className="block text-xs text-muted-foreground">{original ? `${fileSize(original.size)} · streamed from disk` : "No whole-file memory copy"}</span></span>
           </button>
@@ -233,10 +239,23 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
           <label className="space-y-1.5 text-xs text-muted-foreground"><span>Extra JSON: size_bytes is set automatically</span><textarea value={extraJson} readOnly={isUploadActive} onChange={(event) => setExtraJson(event.target.value)} className="min-h-20 w-full rounded-lg border border-white/10 bg-black/20 px-3 py-2 font-mono text-xs text-foreground outline-none focus:border-emerald-400/60" /></label>
 
           <input ref={thumbnailRef} type="file" accept="image/*" disabled={isUploadActive} className="hidden" onChange={(event) => pickThumbnail(event.target.files?.[0])} />
-          <div className="rounded-xl border border-white/10 bg-white/3 p-3">
-            <div className="flex items-center justify-between gap-3"><div><p className="text-sm font-medium">Preview thumbnail</p><p className="text-xs text-muted-foreground">Optional; stored only inside encrypted meta ZIP.</p></div><button type="button" disabled={isUploadActive} onClick={() => thumbnailRef.current?.click()} className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-60"><ImagePlus className="mr-1 inline h-3.5 w-3.5" />{thumbnail ? "Replace" : "Choose"}</button></div>
-            {thumbnail && <div className="mt-3 flex gap-2"><Input value={thumbnailName} readOnly={isUploadActive} onChange={(event) => setThumbnailName(event.target.value)} /><button type="button" disabled={isUploadActive} onClick={() => { setThumbnail(null); setThumbnailName(""); if (thumbnailRef.current) thumbnailRef.current.value = ""; }} className="rounded-lg border border-white/10 px-2 text-muted-foreground hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-60"><X className="h-4 w-4" /></button></div>}
-          </div>
+          <button type="button" disabled={isUploadActive} onClick={() => thumbnailRef.current?.click()} className={pickerClass}>
+            <span className="rounded-lg bg-emerald-400/10 p-2"><ImagePlus className="h-5 w-5 text-emerald-400" /></span>
+            <span className="min-w-0">
+              <span className="block break-all text-sm font-medium">{thumbnail ? thumbnail.name : "Choose preview thumbnail"}</span>
+              <span className="block text-xs text-muted-foreground">{thumbnail ? fileSize(thumbnail.size) : "Optional · stored inside encrypted metadata"}</span>
+            </span>
+          </button>
+          {thumbnail && <div className="flex gap-2">
+            <Input aria-label="Thumbnail filename" value={thumbnailName} readOnly={isUploadActive} onChange={event => setThumbnailName(event.target.value)} />
+            <button type="button" aria-label="Remove thumbnail" disabled={isUploadActive} onClick={() => {
+              setThumbnail(null);
+              setThumbnailName("");
+              if (thumbnailRef.current) thumbnailRef.current.value = "";
+            }} className="rounded-lg border border-white/10 px-2 text-muted-foreground hover:text-red-300 disabled:opacity-60">
+              <X className="h-4 w-4" />
+            </button>
+          </div>}
           {currentUpload && <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-3" role="status" aria-live="polite">
             <div className="flex items-center justify-between gap-3 text-xs"><span className="font-medium text-foreground">{uploadPhase(currentUpload)}</span><span className="tabular-nums text-muted-foreground">{uploadPercent(currentUpload)}%</span></div>
             <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/10"><div className={`h-full rounded-full transition-[width] duration-300 ${currentUpload.stage === "failed" ? "bg-amber-400" : "bg-emerald-400"}`} style={{ width: `${uploadPercent(currentUpload)}%` }} /></div>
@@ -246,7 +265,8 @@ export function UploadModal({ folderId, open, onOpenChange, onUploaded }: Upload
           </div>}
           {showSuccess && <p className="rounded-lg border border-emerald-400/25 bg-emerald-400/10 px-3 py-2 text-xs text-emerald-200" role="status">Encrypted upload complete. You can add another file or close this window.</p>}
           {error && <p className="rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-xs text-amber-200">{error}</p>}
-          <div className="flex justify-end gap-2"><button type="button" disabled={isUploadActive} onClick={closeModal} className="rounded-lg px-3 py-2 text-xs text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50">Close</button>{canResumeCurrentUpload ? <button type="button" disabled={isUploadActive} onClick={() => void resumeCurrentUpload()} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">{submitting ? <><Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />Resuming upload</> : <><RotateCcw className="mr-1 inline h-3.5 w-3.5" />Resume upload</>}</button> : <button type="button" disabled={!original || isUploadActive} onClick={submit} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">{submitting ? <><Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />{currentUpload ? uploadPhase(currentUpload) : "Preparing upload"}</> : "Encrypt & upload"}</button>}</div>
+          {isUploadActive && <p className="text-xs text-muted-foreground">Close this window to continue in the background. Open Transfers to manage the upload.</p>}
+          <div className="flex justify-end gap-2"><button type="button" onClick={closeModal} className="rounded-lg px-3 py-2 text-xs text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50">{isUploadActive ? "Continue in background" : "Close"}</button>{canResumeCurrentUpload ? <button type="button" disabled={isUploadActive} onClick={() => void resumeCurrentUpload()} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">{submitting ? <><Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />Resuming upload</> : <><RotateCcw className="mr-1 inline h-3.5 w-3.5" />Resume upload</>}</button> : <button type="button" disabled={!original || isUploadActive} onClick={submit} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">{submitting ? <><Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />{currentUpload ? uploadPhase(currentUpload) : "Preparing upload"}</> : "Encrypt & upload"}</button>}</div>
         </div>
       </DialogContent>
     </Dialog>

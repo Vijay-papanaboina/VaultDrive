@@ -94,7 +94,7 @@ export function parseS3Settings(form: URLSearchParams): S3Settings {
   ) {
     throw new StorageError("Enter a valid role, bucket, AWS region, and prefix.", 400);
   }
-  const settings = { roleArn, bucket, region, prefix: rawPrefix ? rawPrefix + "/" : "", allowUploads: form.get("allowUploads") === "on" };
+  const settings = { roleArn, bucket, region, prefix: rawPrefix ? rawPrefix + "/" : "", allowUploads: form.get("allowUploads") === "on", allowDeletes: form.get("allowDeletes") === "on" };
   if (sessionPolicy(settings, settings.allowUploads).length > 2048) {
     throw new StorageError("Use a shorter vault prefix for the AWS session policy.", 400);
   }
@@ -107,7 +107,7 @@ export function expectedBucketOwner(settings: S3Settings) {
   return owner;
 }
 
-function sessionPolicy({ bucket, prefix }: S3Settings, write = false): string {
+function sessionPolicy({ bucket, prefix }: S3Settings, write: boolean | "delete" = false): string {
   return JSON.stringify({
     Version: "2012-10-17",
     Statement: [
@@ -119,7 +119,7 @@ function sessionPolicy({ bucket, prefix }: S3Settings, write = false): string {
       },
       {
         Effect: "Allow",
-        Action: write ? ["s3:GetObject", "s3:PutObject", "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"] : "s3:GetObject",
+        Action: write === "delete" ? ["s3:GetObject", "s3:DeleteObject"] : write ? ["s3:GetObject", "s3:PutObject", "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"] : "s3:GetObject",
         Resource: `arn:aws:s3:::${bucket}/${prefix}*`,
       },
     ],
@@ -128,7 +128,7 @@ function sessionPolicy({ bucket, prefix }: S3Settings, write = false): string {
   );
 }
 
-async function assumeRole(settings: S3Settings, externalId: string | undefined, signal: AbortSignal, write = false) {
+async function assumeRole(settings: S3Settings, externalId: string | undefined, signal: AbortSignal, write: boolean | "delete" = false) {
   if (!s3WorkloadRoleArn()) throw new StorageError("Amazon S3 is not configured.", 503);
   const client = stsClient(settings);
   try {
@@ -155,7 +155,7 @@ function stsClient(settings: S3Settings) {
   });
 }
 
-async function connectS3(settings: S3Settings, externalId: string, signal: AbortSignal, write = false) {
+async function connectS3(settings: S3Settings, externalId: string, signal: AbortSignal, write: boolean | "delete" = false) {
   const { Credentials } = await assumeRole(settings, externalId, signal, write);
   const credentials = roleCredentials(Credentials);
   const client = new S3Client({
@@ -255,9 +255,10 @@ export async function verifyS3Source(settings: S3Settings, externalId: string, r
 type Access = Awaited<ReturnType<typeof connectS3>>;
 const sessions = new Map<string, { promise: Promise<Access>; expiresAt: number }>();
 
-export function getS3Access(settings: S3Settings, sourceId: string, write = false): Promise<Access> {
-  if (write && !settings.allowUploads) throw new StorageError("Uploads are disabled for this S3 source.", 405);
-  const key = write ? sourceId + ":upload" : sourceId;
+export function getS3Access(settings: S3Settings, sourceId: string, write: boolean | "delete" = false): Promise<Access> {
+  if (write === "delete" && !settings.allowDeletes) throw new StorageError("Deletion is disabled for this S3 source.", 405);
+  if (write === true && !settings.allowUploads) throw new StorageError("Uploads are disabled for this S3 source.", 405);
+  const key = write === "delete" ? sourceId + ":delete" : write ? sourceId + ":upload" : sourceId;
   const cached = sessions.get(key);
   if (cached && cached.expiresAt > Date.now() + TEMP_CREDENTIAL_RENEWAL_MS) return cached.promise;
 
@@ -278,7 +279,7 @@ export function getS3Access(settings: S3Settings, sourceId: string, write = fals
 }
 
 export function forgetS3Access(sourceId: string, uploadsOnly = false) {
-  for (const key of uploadsOnly ? [sourceId + ":upload"] : [sourceId, sourceId + ":upload"]) {
+  for (const key of uploadsOnly ? [sourceId + ":upload", sourceId + ":delete"] : [sourceId, sourceId + ":upload", sourceId + ":delete"]) {
     const entry = sessions.get(key);
     sessions.delete(key);
     void entry?.promise.then(({ client }) => client.destroy(), () => undefined);

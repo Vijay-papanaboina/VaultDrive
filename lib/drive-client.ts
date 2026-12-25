@@ -1,11 +1,12 @@
+import { sessionFetch } from "@/lib/session-fetch";
 import type { BreadcrumbItem, DriveFolder, DriveMetaFile } from "@/types";
 import { storageApiPath } from "@/lib/storage-paths";
 
 export async function fetchSubfolders(sourceId: string, parentId: string, signal?: AbortSignal): Promise<DriveFolder[]> {
   const params = new URLSearchParams({ parentId });
-  const res = await fetch(
+  const res = await sessionFetch(
     storageApiPath(sourceId, `folders?${params.toString()}`),
-    { signal }
+    { signal, cache: "no-store" }
   );
   if (!res.ok) throw new Error("Failed to fetch folders");
   const data = await res.json();
@@ -14,9 +15,9 @@ export async function fetchSubfolders(sourceId: string, parentId: string, signal
 
 export async function fetchBreadcrumbs(sourceId: string, folderId: string, signal?: AbortSignal): Promise<BreadcrumbItem[]> {
   const params = new URLSearchParams({ folderId });
-  const res = await fetch(
+  const res = await sessionFetch(
     storageApiPath(sourceId, `path?${params.toString()}`),
-    { signal }
+    { signal, cache: "no-store" }
   );
   if (!res.ok) throw new Error("Failed to fetch breadcrumbs");
   const data = await res.json();
@@ -25,9 +26,9 @@ export async function fetchBreadcrumbs(sourceId: string, folderId: string, signa
 
 export async function fetchMetaList(sourceId: string, folderId: string, signal?: AbortSignal): Promise<DriveMetaFile[]> {
   const params = new URLSearchParams({ folderId });
-  const res = await fetch(
+  const res = await sessionFetch(
     storageApiPath(sourceId, `meta?${params.toString()}`),
-    { signal }
+    { signal, cache: "no-store" }
   );
   if (!res.ok) throw new Error(`Failed to list meta files: HTTP ${res.status}`);
   const data = await res.json();
@@ -39,7 +40,7 @@ export async function fetchMetaBytes(
   metaFileId: string,
   signal?: AbortSignal
 ): Promise<Uint8Array> {
-  const response = await fetch(storageApiPath(sourceId, `meta/${encodeURIComponent(metaFileId)}`), { signal });
+  const response = await sessionFetch(storageApiPath(sourceId, `meta/${encodeURIComponent(metaFileId)}`), { signal, cache: "no-store" });
   if (!response.ok) throw new Error(`Failed to fetch metadata file: HTTP ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 }
@@ -52,7 +53,7 @@ export async function trashMetaFile(
   signal?: AbortSignal,
   expectedRevision?: string
 ): Promise<{ metaFileId: string; payloadFileId: string }> {
-  const response = await fetch(storageApiPath(sourceId, `meta/${encodeURIComponent(metaFileId)}`), {
+  const response = await sessionFetch(storageApiPath(sourceId, `meta/${encodeURIComponent(metaFileId)}`), {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ expectedMetaName, expectedModifiedTime, expectedRevision }),
@@ -61,11 +62,11 @@ export async function trashMetaFile(
   });
   if (!response.ok) {
     const message = (await response.text()).trim();
-    throw new Error(message || "Could not move this file pair to Trash.");
+    throw new Error(message || "Could not delete this file pair.");
   }
   const result = await response.json() as { metaFileId?: unknown; payloadFileId?: unknown };
   if (result.metaFileId !== metaFileId || typeof result.payloadFileId !== "string") {
-    throw new Error("The server returned an invalid Trash confirmation.");
+    throw new Error("The server returned an invalid deletion confirmation.");
   }
   return { metaFileId: result.metaFileId, payloadFileId: result.payloadFileId };
 }
@@ -86,7 +87,7 @@ export async function updateMetaFile(
 
   if (expectedRevision) headers["X-VaultDrive-Revision"] = expectedRevision;
 
-  const res = await fetch(storageApiPath(sourceId, `meta/${encodeURIComponent(fileId)}`), {
+  const res = await sessionFetch(storageApiPath(sourceId, `meta/${encodeURIComponent(fileId)}`), {
     method: "PUT",
     headers,
     body: new Uint8Array(encryptedBytes),

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
+import { EncryptedMetaCache } from "../lib/encrypted-meta-cache.ts";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
 
@@ -20,8 +21,6 @@ const [
   { getPreviewFileType },
   settings,
   age,
-  { argon2id },
-  { bech32 },
   { matchesMetadataRevision, reconcileMetadataCache },
   { decryptMetaZip, encryptMetaZip },
   metadataLimits,
@@ -30,8 +29,6 @@ const [
   import("../lib/preview-file-type.ts"),
   import("../lib/download-settings.ts"),
   import("age-encryption"),
-  import("hash-wasm"),
-  import("@scure/base"),
   import("../lib/meta-decryption.ts"),
   import("../lib/crypto.ts"),
   import("../lib/metadata-limits.ts"),
@@ -47,18 +44,7 @@ const {
 } = metadataLimits;
 const MIB = 1024 * 1024;
 const TEST_FILE_NAME = "preview-fixture.bin";
-const IDENTITY = bech32.encodeFromBytes(
-  "AGE-SECRET-KEY-",
-  await argon2id({
-    password: "preview test passphrase",
-    salt: "preview-test@example.invalid",
-    iterations: 1,
-    memorySize: 8192,
-    hashLength: 32,
-    parallelism: 1,
-    outputType: "binary",
-  }),
-).toUpperCase();
+const IDENTITY = await age.generateX25519Identity();
 
 function checkFileTypes() {
   const cases = [
@@ -157,6 +143,18 @@ function testMetadataCacheReconciliation() {
     assert.deepEqual(revokedUrls, [], "a matching metadata revision should retain its thumbnail URL");
 
     const changedRevision = { ...cachedDriveFile, revision: "provider-revision-2" };
+    const encrypted = new EncryptedMetaCache();
+    const bytes = new Uint8Array([1, 2, 3]);
+    encrypted.set(cachedDriveFile, bytes);
+    structuredClone(bytes, { transfer: [bytes.buffer] });
+    const workerInput = encrypted.get(unchanged);
+    assert.deepEqual([...workerInput], [1, 2, 3]);
+    structuredClone(workerInput, { transfer: [workerInput.buffer] });
+    assert.deepEqual([...encrypted.get(unchanged)], [1, 2, 3]);
+    assert.equal(encrypted.get(changedRevision), undefined);
+    encrypted.set(changedRevision, new Uint8Array([4]));
+    encrypted.clear();
+    assert.equal(encrypted.get(changedRevision), undefined);
     assert.equal(changedRevision.size, cachedDriveFile.size, "the provider revision fixture keeps the same size");
     assert.equal(matchesMetadataRevision(cachedDriveFile, changedRevision), false);
     const refreshed = reconcileMetadataCache([changedRevision], [cached]);

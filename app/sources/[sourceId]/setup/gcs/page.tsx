@@ -1,10 +1,9 @@
 import Link from "next/link";
 import { SourceNameForm } from "@/components/source-name-form";
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { GcsSetupPanel } from "@/components/gcs-setup-panel";
-import { auth } from "@/lib/auth";
+import { getPageSession } from "@/lib/page-session";
 import { getOwnedSource } from "@/lib/storage/server/connections";
 import { gcsBrokerConfig } from "@/lib/storage/server/gcs-access";
 import { gcsAccountName, getGcsSettings } from "@/lib/storage/server/gcs-connections";
@@ -22,7 +21,7 @@ export default async function GcsSetupPage({ params, searchParams }: {
   params: Promise<{ sourceId: string }>;
   searchParams: Promise<{ notice?: string; uploads?: string }>;
 }) {
-  const session = await auth.api.getSession({ headers: await headers(), query: { disableCookieCache: true } });
+  const session = await getPageSession(true);
   if (!session) redirect("/");
   const { sourceId } = await params;
   const source = await getOwnedSource(session.user.id, sourceId);
@@ -37,7 +36,7 @@ export default async function GcsSetupPage({ params, searchParams }: {
       <Link href="/sources" className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
         <ArrowLeft className="size-4" /> Sources
       </Link>
-      <h1 className="text-2xl font-semibold">{settings ? "Google Cloud Storage upload settings" : "Connect Google Cloud Storage"}</h1>
+      <h1 className="text-2xl font-semibold">{settings ? "Google Cloud Storage permissions" : "Connect Google Cloud Storage"}</h1>
       {message && <p role="alert" className="mt-5 rounded-lg border border-amber-400/25 bg-amber-400/5 p-3 text-sm">{message}</p>}
       {!broker && <p className="mt-5 text-sm text-muted-foreground">{notices["not-configured"]}</p>}
       {source.rootFolderId && (

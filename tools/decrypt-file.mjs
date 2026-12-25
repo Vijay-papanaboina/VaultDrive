@@ -1,39 +1,16 @@
 #!/usr/bin/env node
 import fs from "fs";
 import path from "path";
-import argon2 from "argon2";
+import { unlockIdentity } from "../lib/vault-key.ts";
+import { MAX_ENCRYPTED_METADATA_BYTES } from "../lib/metadata-limits.ts";
 import readline from "readline";
 import { Writable, Readable } from "stream";
+import { pipeline } from "node:stream/promises";
+import { randomUUID } from "node:crypto";
 
 // Load ES module dependencies from root
-import { bech32 } from "@scure/base";
 import { Decrypter } from "age-encryption";
-
-const DEFAULT_EMAIL = "";
-
-function askEmail(query) {
-  return new Promise((resolve) => {
-    if (!process.stdin.isTTY) {
-      const rl = readline.createInterface({
-        input: process.stdin,
-        output: new Writable({ write: () => {} })
-      });
-      rl.on("line", (line) => {
-        rl.close();
-        resolve(line.trim());
-      });
-      return;
-    }
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout
-    });
-    rl.question(query, (answer) => {
-      rl.close();
-      resolve(answer.trim());
-    });
-  });
-}
+import { unzipSync } from "fflate";
 
 /**
  * Secure password input using terminal raw mode.
@@ -84,20 +61,10 @@ function askPassphrase(query) {
   });
 }
 
-/**
- * Derive deterministic X25519 identity keypair matching the browser implementation.
- */
-async function deriveAgeIdentity(passphrase, email) {
-  const privateKeyBytes = await argon2.hash(passphrase, {
-    raw: true,
-    salt: Buffer.from(email),
-    timeCost: 3,
-    memoryCost: 65536,
-    hashLength: 32,
-    parallelism: 1,
-    type: argon2.argon2id,
-  });
-  return bech32.encodeFromBytes("AGE-SECRET-KEY-", privateKeyBytes).toUpperCase();
+async function unlockVault(keyFile) {
+  if (!keyFile || fs.statSync(keyFile).size > 2048) throw new Error("Provide an encrypted vault key with --vault-key.");
+  const record = JSON.parse(fs.readFileSync(keyFile, "utf8"));
+  return unlockIdentity(record, await askPassphrase("Enter vault passphrase: "));
 }
 
 function printUsage() {
@@ -114,7 +81,7 @@ Options:
   --dir, -d         Path to a directory containing encrypted files to scan recursively
   --output, -o      (Optional) Directory where mirrored decrypted structure is written.
                     If omitted, decrypts in-place inside 'decrypted/' folders.
-  --email, -e       Account email address for Argon2id salt derivation
+  --vault-key, -k   Encrypted vault key file exported from VaultDrive
   --help, -h        Display this help message
 `);
 }
@@ -147,75 +114,56 @@ function detectFileType(filePath) {
   return { isAge: false };
 }
 
+function safeName(name) {
+  if (!name || name === "." || name === ".." || /[\\/:\u0000-\u001f\u007f]/.test(name)) {
+    throw new Error("Unsafe decrypted filename.");
+  }
+  return name;
+}
+
 async function decryptSinglePassPayload(filePath, outputDir, identity) {
   const dec = new Decrypter();
   dec.addIdentity(identity);
-
-  const nodeReadStream = fs.createReadStream(filePath);
-  const webReadStream = Readable.toWeb(nodeReadStream);
-  const decryptedWebStream = await dec.decrypt(webReadStream);
-  const nodeDecryptedReadStream = Readable.fromWeb(decryptedWebStream);
-
-  return new Promise((resolve, reject) => {
-    let state = "HEADER_LEN";
-    let lenBuffer = Buffer.alloc(0);
-    let nameLen = 0;
-    let nameBuffer = Buffer.alloc(0);
-    let writeStream = null;
-    let outputPath = "";
-
-    nodeDecryptedReadStream.on("data", (chunk) => {
-      let offset = 0;
-      while (offset < chunk.length) {
-        if (state === "HEADER_LEN") {
-          const needed = 4 - lenBuffer.length;
-          const available = chunk.length - offset;
-          const toRead = Math.min(needed, available);
-          lenBuffer = Buffer.concat([lenBuffer, chunk.slice(offset, offset + toRead)]);
-          offset += toRead;
-
-          if (lenBuffer.length === 4) {
-            nameLen = lenBuffer.readUInt32BE(0);
-            state = "HEADER_NAME";
-          }
-        } else if (state === "HEADER_NAME") {
-          const needed = nameLen - nameBuffer.length;
-          const available = chunk.length - offset;
-          const toRead = Math.min(needed, available);
-          nameBuffer = Buffer.concat([nameBuffer, chunk.slice(offset, offset + toRead)]);
-          offset += toRead;
-
-          if (nameBuffer.length === nameLen) {
-            const originalName = nameBuffer.toString("utf8");
-            outputPath = path.join(outputDir, originalName);
-            writeStream = fs.createWriteStream(outputPath);
-            writeStream.on("error", reject);
-            state = "STREAMING";
-          }
-        } else if (state === "STREAMING") {
-          const remaining = chunk.slice(offset);
-          if (remaining.length > 0 && writeStream) {
-            writeStream.write(remaining);
-          }
-          break;
+  const input = fs.createReadStream(filePath);
+  let temporary;
+  let outputPath;
+  try {
+    const decrypted = await dec.decrypt(Readable.toWeb(input));
+    await pipeline(Readable.fromWeb(decrypted), async function* (chunks) {
+      let header = Buffer.alloc(0);
+      for await (const chunk of chunks) {
+        if (outputPath) {
+          yield chunk;
+          continue;
         }
+        header = Buffer.concat([header, chunk]);
+        if (header.length < 4) continue;
+        const nameLength = header.readUInt32BE(0);
+        if (!nameLength || nameLength > 1024 * 1024) throw new Error("Invalid filename header.");
+        if (header.length < 4 + nameLength) continue;
+        const name = new TextDecoder("utf-8", { fatal: true }).decode(header.subarray(4, 4 + nameLength));
+        outputPath = path.join(outputDir, safeName(name));
+        yield header.subarray(4 + nameLength);
+        header = null;
       }
+      if (!outputPath) throw new Error("Incomplete filename header.");
+    }, async (chunks) => {
+      const candidate = path.join(outputDir, randomUUID() + ".part");
+      const file = await fs.promises.open(candidate, "wx", 0o600);
+      temporary = candidate;
+      await pipeline(chunks, file.createWriteStream());
     });
-
-    nodeDecryptedReadStream.on("end", () => {
-      if (writeStream) {
-        writeStream.end();
-        writeStream.on("finish", () => resolve(outputPath));
-      } else {
-        reject(new Error("Decryption output ended prematurely before header parsing completed."));
-      }
-    });
-
-    nodeDecryptedReadStream.on("error", reject);
-  });
+    await fs.promises.rename(temporary, outputPath);
+    temporary = undefined;
+    return outputPath;
+  } finally {
+    input.destroy();
+    if (temporary) await fs.promises.unlink(temporary);
+  }
 }
 
 async function decryptMetaZip(filePath, outputDir, identity) {
+  if (fs.statSync(filePath).size > MAX_ENCRYPTED_METADATA_BYTES) throw new Error("Metadata file is too large.");
   const fileName = path.basename(filePath);
   const metaId = fileName.replace(/\.meta$/i, "");
 
@@ -234,7 +182,15 @@ async function decryptMetaZip(filePath, outputDir, identity) {
   const zipBytes = Buffer.concat(chunks);
 
   // Unzip in-memory
-  const files = fflate.unzipSync(zipBytes);
+  let expanded = 0;
+  const files = unzipSync(zipBytes, {
+    filter(entry) {
+      safeName(entry.name);
+      expanded += entry.originalSize;
+      if (expanded > MAX_ENCRYPTED_METADATA_BYTES) throw new Error("Metadata archive is too large.");
+      return true;
+    },
+  });
 
   // Ensure flattened meta folder exists at target output level
   const metaOutputDir = path.join(outputDir, "meta");
@@ -249,8 +205,15 @@ async function decryptMetaZip(filePath, outputDir, identity) {
     if (entryName === "details.json") {
       targetFileName = `${metaId}.details.json`;
     }
-    const targetPath = path.join(metaOutputDir, targetFileName);
-    fs.writeFileSync(targetPath, entryBytes);
+    const targetPath = path.join(metaOutputDir, safeName(targetFileName));
+    const temporary = path.join(metaOutputDir, randomUUID() + ".part");
+    fs.writeFileSync(temporary, entryBytes, { mode: 0o600, flag: "wx" });
+    try {
+      fs.renameSync(temporary, targetPath);
+    } catch (error) {
+      fs.unlinkSync(temporary);
+      throw error;
+    }
     extractedPaths.push(targetFileName);
   }
 
@@ -329,7 +292,7 @@ async function main() {
   let filePath = "";
   let dirPath = "";
   let outputDir = "";
-  let email = DEFAULT_EMAIL;
+  let keyFile = "";
   let showHelp = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -339,8 +302,8 @@ async function main() {
       dirPath = args[++i];
     } else if (args[i] === "--output" || args[i] === "-o") {
       outputDir = args[++i];
-    } else if (args[i] === "--email" || args[i] === "-e") {
-      email = args[++i];
+    } else if (args[i] === "--vault-key" || args[i] === "-k") {
+      keyFile = args[++i];
     } else if (args[i] === "--help" || args[i] === "-h") {
       showHelp = true;
     }
@@ -362,15 +325,6 @@ async function main() {
     process.exit(1);
   }
 
-  // Ensure email is resolved
-  if (!email || !email.trim()) {
-    email = await askEmail("Enter account email: ");
-    if (!email || !email.trim()) {
-      console.error("\nError: Account email is required for key derivation.");
-      process.exit(1);
-    }
-  }
-
   if (filePath) {
     if (!fs.existsSync(filePath)) {
       console.error(`Error: Encrypted file does not exist at ${filePath}`);
@@ -382,12 +336,7 @@ async function main() {
       process.exit(1);
     }
 
-    const passphrase = await askPassphrase("Enter decryption passphrase: ");
-    if (!passphrase || !passphrase.trim()) {
-      console.error("\nError: Passphrase cannot be empty.");
-      process.exit(1);
-    }
-    const identity = await deriveAgeIdentity(passphrase.trim(), email.trim());
+    const identity = await unlockVault(keyFile);
 
     const destDir = outputDir || ".";
     if (!fs.existsSync(destDir)) {
@@ -398,7 +347,7 @@ async function main() {
     try {
       let resolvedOutputPath = "";
       if (path.basename(filePath).toLowerCase().endsWith(".meta")) {
-        resolvedOutputPath = await decryptPlainFile(filePath, destDir, identity);
+        resolvedOutputPath = await decryptMetaZip(filePath, destDir, identity);
       } else {
         resolvedOutputPath = await decryptSinglePassPayload(filePath, destDir, identity);
       }
@@ -415,12 +364,7 @@ async function main() {
       process.exit(1);
     }
 
-    const passphrase = await askPassphrase("Enter decryption passphrase: ");
-    if (!passphrase || !passphrase.trim()) {
-      console.error("\nError: Passphrase cannot be empty.");
-      process.exit(1);
-    }
-    const identity = await deriveAgeIdentity(passphrase.trim(), email.trim());
+    const identity = await unlockVault(keyFile);
 
     const resolvedOutputDir = outputDir ? path.resolve(outputDir) : "";
     const baseInputDir = path.resolve(dirPath);
@@ -435,6 +379,7 @@ async function main() {
     }
 
     console.log(`\n🎉 Decryption finished. Successfully decrypted: ${state.successCount}/${state.totalFiles} file(s).`);
+    if (state.successCount !== state.totalFiles) process.exitCode = 1;
   }
 }
 

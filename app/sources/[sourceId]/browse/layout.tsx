@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { PassphraseGate } from "@/components/passphrase-gate";
 import { SelectionProvider } from "@/components/selection-provider";
@@ -9,7 +8,8 @@ import { FileUploadProvider } from "@/components/file-upload-provider";
 import { MediaPreviewProvider } from "@/components/media-preview-provider";
 import { FileDeleteProvider } from "@/components/file-delete-provider";
 import { StorageSourceProvider } from "@/hooks/use-storage-source";
-import { auth } from "@/lib/auth";
+import { CryptoProvider } from "@/hooks/use-crypto";
+import { getPageSession } from "@/lib/page-session";
 import { requireActiveSource } from "@/lib/storage/server/connections";
 import { getAzureSettings } from "@/lib/storage/server/azure-connections";
 import { getGcsSettings } from "@/lib/storage/server/gcs-connections";
@@ -27,7 +27,7 @@ interface BrowseLayoutProps {
 
 export default async function BrowseLayout({ children, params }: BrowseLayoutProps) {
   const { sourceId } = await params;
-  const session = await auth.api.getSession({ headers: await headers(), query: { disableCookieCache: true } });
+  const session = await getPageSession();
   if (!session) redirect("/");
 
   const source = await requireActiveSource(session.user.id, sourceId);
@@ -38,32 +38,35 @@ export default async function BrowseLayout({ children, params }: BrowseLayoutPro
       : source.provider === "azure" ? await getAzureSettings(session.user.id, source.id) : null;
 
   return (
-    <StorageSourceProvider
-      key={source.id}
-      sourceId={source.id}
-      label={source.displayName}
-      provider={source.provider}
-      readOnly={!["google-drive", "onedrive", "dropbox"].includes(source.provider)}
-      canUpload={["google-drive", "onedrive", "dropbox"].includes(source.provider) || Boolean(settings?.allowUploads)}
-    >
-      <SelectionProvider>
-        <FileDownloadProvider>
-          <FileUploadProvider>
-            <MediaPreviewProvider>
-              <FileDeleteProvider>
-                <div className="flex min-h-screen flex-col">
-                  <DriveHeader />
-                  <PassphraseGate>
-                    <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
-                      {children}
-                    </main>
-                  </PassphraseGate>
-                </div>
-              </FileDeleteProvider>
-            </MediaPreviewProvider>
-          </FileUploadProvider>
-        </FileDownloadProvider>
-      </SelectionProvider>
-    </StorageSourceProvider>
+    <CryptoProvider key={source.id} sourceId={source.id}>
+      <StorageSourceProvider
+        key={source.id}
+        sourceId={source.id}
+        label={source.displayName}
+        provider={source.provider}
+        readOnly={!["google-drive", "onedrive", "dropbox"].includes(source.provider)}
+        canDelete={["google-drive", "onedrive", "dropbox"].includes(source.provider) || Boolean(settings?.allowDeletes)}
+        canUpload={["google-drive", "onedrive", "dropbox"].includes(source.provider) || Boolean(settings?.allowUploads)}
+      >
+        <SelectionProvider>
+          <FileDownloadProvider>
+            <FileUploadProvider>
+              <MediaPreviewProvider>
+                <FileDeleteProvider>
+                  <div className="flex min-h-screen flex-col">
+                    <DriveHeader />
+                    <PassphraseGate>
+                      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+                        {children}
+                      </main>
+                    </PassphraseGate>
+                  </div>
+                </FileDeleteProvider>
+              </MediaPreviewProvider>
+            </FileUploadProvider>
+          </FileDownloadProvider>
+        </SelectionProvider>
+      </StorageSourceProvider>
+    </CryptoProvider>
   );
 }

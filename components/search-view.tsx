@@ -21,6 +21,7 @@ interface SearchViewProps {
 export function SearchView({ folderId }: SearchViewProps) {
   const { sourceId } = useStorageSource();
   const {
+    hasPassphrase,
     clearPassphrase,
     dismissedPassphraseError,
     setDismissedPassphraseError,
@@ -33,7 +34,7 @@ export function SearchView({ folderId }: SearchViewProps) {
   } = useQuery<BreadcrumbItem[]>({
     queryKey: ["breadcrumbs", folderId],
     queryFn: ({ signal }) => fetchBreadcrumbs(sourceId, folderId, signal),
-    enabled: !!folderId,
+    enabled: !!folderId && hasPassphrase,
   });
 
   // Derive root folder display name from breadcrumbs (everything except "my drive")
@@ -112,7 +113,7 @@ export function SearchView({ folderId }: SearchViewProps) {
 
       <DecryptionErrorDialog
         open={decryptPrompt.isOpen}
-        description="Some files in these folders could not be decrypted. This might be due to a wrong passphrase. Would you like to re-enter it?"
+        description="Some files in these folders could not be decrypted. They may belong to another vault or be damaged."
         onOpenChange={decryptPrompt.setIsOpen}
         onCancel={decryptPrompt.dismiss}
         onStop={decryptPrompt.stop}

@@ -19,7 +19,7 @@ const DECRYPT_CONCURRENCY = 4;
 
 export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: string) {
   const { hasPassphrase, keyVersion, getPassphrase, registerSensitiveCleanup, setDismissedPassphraseError } = useCrypto();
-  const { sourceId } = useStorageSource();
+  const { sourceId, encryptedMeta } = useStorageSource();
   const queryClient = useQueryClient();
   const [refreshKey, setRefreshKey] = useState(0);
   const [files, setFiles] = useState<ProgressiveMetaFile[]>([]);
@@ -48,10 +48,19 @@ export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: str
   }, []);
 
   const refetch = useCallback(() => {
+    for (const file of files) {
+      if (file.decryptError) encryptedMeta.delete(file.driveFile.id);
+    }
+    for (const id of new Set([rootFolderId, ...Object.keys(folderIdToPath)])) {
+      for (const prefix of ["subfolders", "meta-list"]) {
+        void queryClient.invalidateQueries({ queryKey: [prefix, id], refetchType: "none" });
+      }
+    }
+    void queryClient.invalidateQueries({ queryKey: ["breadcrumbs", rootFolderId] });
     clearSensitiveState();
     setDismissedPassphraseError(false);
     setRefreshKey((key) => key + 1);
-  }, [clearSensitiveState, setDismissedPassphraseError]);
+  }, [clearSensitiveState, encryptedMeta, files, folderIdToPath, queryClient, rootFolderId, setDismissedPassphraseError]);
 
   useEffect(() => {
     const identity = getPassphrase();
@@ -86,8 +95,10 @@ export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: str
           };
           apply({ ...file, status: "downloading" });
           try {
-            const bytes = await fetchMetaBytes(sourceId, fileId, signal);
+            const cached = encryptedMeta.get(file.driveFile);
+            const bytes = cached ?? await fetchMetaBytes(sourceId, fileId, signal);
             signal.throwIfAborted();
+            if (!cached) encryptedMeta.set(file.driveFile, bytes);
             apply({ ...file, status: "decrypting" });
             const result = await decryptWithWorker(worker, fileId, identity!, bytes, 30_000, signal);
             if (!signal.aborted) apply(createResolvedMetaFile(file.driveFile, result));
@@ -121,8 +132,16 @@ export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: str
           cursor += batch.length;
           const results = await Promise.all(batch.map(async (id) => {
             const [children, listing] = await Promise.all([
-              fetchSubfolders(sourceId, id, signal),
-              fetchMetaList(sourceId, id, signal),
+              queryClient.fetchQuery({
+                queryKey: ["subfolders", id],
+                queryFn: ({ signal: querySignal }) => fetchSubfolders(sourceId, id, AbortSignal.any([signal, querySignal])),
+                retry: false,
+              }),
+              queryClient.fetchQuery({
+                queryKey: ["meta-list", id],
+                queryFn: ({ signal: querySignal }) => fetchMetaList(sourceId, id, AbortSignal.any([signal, querySignal])),
+                retry: false,
+              }),
             ]);
             return { id, children, listing: listing.map((file) => ({ ...file, folderId: id })) };
           }));
@@ -139,7 +158,6 @@ export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: str
             const cached = queryClient.getQueryData<ProgressiveMetaFile[]>(cacheKey);
             const files = reconcileMetadataCache(listing, cached);
             queryClient.setQueryData(cacheKey, files);
-            queryClient.setQueryData(["meta-list", id, keyVersion, refreshKey], listing);
             return { id, files };
           });
           setFolderIdToPath({ ...pathMap });
@@ -167,7 +185,7 @@ export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: str
       terminateWorkers();
       if (operation.current === controller) operation.current = null;
     };
-  }, [getPassphrase, hasPassphrase, keyVersion, queryClient, refreshKey, rootFolderId, rootFolderName, sourceId]);
+  }, [getPassphrase, hasPassphrase, keyVersion, queryClient, refreshKey, rootFolderId, rootFolderName, sourceId, encryptedMeta]);
 
   return {
     files: hasPassphrase ? files : [],

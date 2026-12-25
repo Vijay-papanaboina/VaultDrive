@@ -1,7 +1,9 @@
+import type { VaultRecord } from "@/lib/vault-record";
 import type { BreadcrumbItem, DriveFolder, DriveMetaFile } from "@/types";
 import type { DirectPayloadSession } from "@/lib/direct-payload-source";
 
 export interface StorageConnector {
+  saveVaultKey(name: string, record: VaultRecord, signal: AbortSignal): Promise<void>;
   listFolders(folderId: string, signal: AbortSignal): Promise<DriveFolder[]>;
   listMetadata(folderId: string, signal: AbortSignal): Promise<DriveMetaFile[]>;
   breadcrumbs(folderId: string, signal: AbortSignal): Promise<BreadcrumbItem[]>;

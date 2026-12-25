@@ -36,20 +36,34 @@ try {
   await client.query('INSERT INTO "user" (id) VALUES ($1)', [id]);
   await client.query("INSERT INTO storage_connections (id, owner_id, provider, label, google_subject, credential) VALUES ($1, $2, 'google-drive', 'Existing vault', 'subject', 'fixture')", [randomUUID(), id]);
   await client.query("INSERT INTO storage_connections (id, owner_id, provider, label, google_subject, credential) VALUES ($1, $2, 'google-drive', 'Existing vault', 'other', 'fixture')", [randomUUID(), id]);
-  assert.equal((await runStorageMigrations(client, migrations)).length, 8);
+  const perSource = new URL("010_source_vault_keys.sql", migrations);
+  const migration = await readFile(perSource, "utf8");
+  const deletion = new URL("011_object_deletion.sql", migrations);
+  const deletionSql = await readFile(deletion, "utf8");
+  await rm(deletion);
+  await rm(perSource);
+  assert.equal((await runStorageMigrations(client, migrations)).length, 9);
+  await client.query("INSERT INTO vault_keys (owner_id, vault_id, revision, envelope) VALUES ($1, 'old-vault', 1, $2)", [id, { fixture: true }]);
+  await client.query("INSERT INTO vault_key_backups (source_id, revision) SELECT id, 1 FROM storage_connections WHERE owner_id = $1", [id]);
+  await writeFile(perSource, migration);
+  await writeFile(deletion, deletionSql);
+  assert.deepEqual(await runStorageMigrations(client, migrations), ["010_source_vault_keys.sql", "011_object_deletion.sql"]);
+  assert.deepEqual((await client.query("SELECT envelope FROM vault_key_archive WHERE owner_id = $1", [id])).rows[0].envelope, { fixture: true });
+  assert.equal((await client.query("SELECT count(*) FROM vault_key_backup_archive")).rows[0].count, "2");
+  assert.equal((await client.query("SELECT count(*) FROM vault_keys")).rows[0].count, "0");
   const names = await client.query("SELECT display_name FROM storage_connections ORDER BY display_name");
   assert.deepEqual(names.rows.map(row => row.display_name), ["Existing vault", "Existing vault (2)"]);
   await assert.rejects(client.query("UPDATE storage_connections SET display_name = NULL"), { code: "23502" });
   assert.equal((await client.query("SELECT label FROM storage_connections")).rows[0].label, "Existing vault");
   assert.deepEqual(await runStorageMigrations(client, migrations), []);
 
-  const forward = new URL("009_fixture.sql", migrations);
+  const forward = new URL("012_fixture.sql", migrations);
   await writeFile(forward, "CREATE TABLE rollback_probe (id integer); SELECT * FROM nonexistent_fixture;");
   await assert.rejects(runStorageMigrations(client, migrations));
   const { rows } = await client.query("SELECT to_regclass('rollback_probe') AS probe");
   assert.equal(rows[0].probe, null);
   await writeFile(forward, "CREATE TABLE rollback_probe (id integer);");
-  assert.deepEqual(await runStorageMigrations(client, migrations), ["009_fixture.sql"]);
+  assert.deepEqual(await runStorageMigrations(client, migrations), ["012_fixture.sql"]);
 
   await writeFile(forward, "-- changed after application\nCREATE TABLE rollback_probe (id integer);");
   await assert.rejects(runStorageMigrations(client, migrations), /history does not match/);

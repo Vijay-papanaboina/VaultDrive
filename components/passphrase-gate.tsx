@@ -1,199 +1,172 @@
 "use client";
 
+import { sessionFetch } from "@/lib/session-fetch";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCrypto } from "@/hooks/use-crypto";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { useSession } from "@/lib/auth-client";
+import { createRecoveryPhrase } from "@/lib/vault-key";
+import { parseVaultRecord, type VaultRecord } from "@/lib/vault-record";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Eye, EyeOff, KeyRound, Loader2, ShieldAlert } from "lucide-react";
+import { KeyRound, Loader2 } from "lucide-react";
 
-/**
- * Global passphrase gate — shown immediately on /drive entry (login or refresh).
- * No test file needed: passphrase is stored and any wrong-key errors
- * surface naturally per-card when decryption fails.
- */
 export function PassphraseGate({ children }: { children: React.ReactNode }) {
-  const {
-    hasPassphrase,
-    setPassphrase,
-    cancelPassphraseOperation,
-    passphraseError,
-    clearPassphraseError,
-    isGateOpen,
-    setIsGateOpen,
-    registerSensitiveCleanup,
-  } = useCrypto();
+  const { vaultUrl, hasPassphrase, setPassphrase, cancelPassphraseOperation, isGateOpen, setIsGateOpen, registerSensitiveCleanup, backupWarning, syncBackups } = useCrypto();
+  const { data: session } = useSession();
+  const userId = session?.user.id;
+  const open = !hasPassphrase || isGateOpen;
+  const [loaded, setLoaded] = useState<{ userId: string; record: VaultRecord | null }>();
+  const record = loaded?.userId === userId ? loaded?.record : undefined;
+  const [mode, setMode] = useState<"default" | "create" | "recover" | "import">("default");
+  const [phrase, setPhrase] = useState("");
+  const [confirmation, setConfirmation] = useState("");
   const [value, setValue] = useState("");
-  const [showPw, setShowPw] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [unlockError, setUnlockError] = useState<string | null>(null);
-  const submitGenerationRef = useRef(0);
-  const pendingSubmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const invalidatePendingSubmit = useCallback((cancelDerivation = false) => {
-    submitGenerationRef.current += 1;
-    if (pendingSubmitTimerRef.current !== null) {
-      clearTimeout(pendingSubmitTimerRef.current);
-      pendingSubmitTimerRef.current = null;
-    }
-    if (cancelDerivation) cancelPassphraseOperation();
-  }, [cancelPassphraseOperation]);
-
-  const clearSensitiveState = useCallback(() => {
-    invalidatePendingSubmit();
+  const [repeat, setRepeat] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const generation = useRef(0);
+  const clear = useCallback(() => {
+    generation.current++;
     setValue("");
-    setShowPw(false);
-    setLoading(false);
-    setUnlockError(null);
-  }, [invalidatePendingSubmit]);
+    setRepeat("");
+    setPhrase("");
+    setConfirmation("");
+    setMode("default");
+    setBusy(false);
+    setError("");
+    setLoaded(undefined);
+  }, []);
 
   useEffect(() => {
-    const unregister = registerSensitiveCleanup(clearSensitiveState);
+    const operation = generation;
+    const unregister = registerSensitiveCleanup(clear);
     return () => {
-      invalidatePendingSubmit(true);
+      operation.current++;
+      cancelPassphraseOperation();
       unregister();
     };
-  }, [clearSensitiveState, invalidatePendingSubmit, registerSensitiveCleanup]);
+  }, [clear, registerSensitiveCleanup, cancelPassphraseOperation]);
 
-  function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const passphrase = value.trim();
-    if (!passphrase) return;
-    invalidatePendingSubmit(true);
-    const submitGeneration = submitGenerationRef.current;
-    setUnlockError(null);
-    setLoading(true);
-    // Small delay so the spinner renders before derivation blocks
-    pendingSubmitTimerRef.current = setTimeout(async () => {
-      pendingSubmitTimerRef.current = null;
-      if (submitGeneration !== submitGenerationRef.current) return;
+  useEffect(() => {
+    if (!open || !userId) return;
+    const controller = new AbortController();
+    sessionFetch(vaultUrl, { cache: "no-store", signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (!controller.signal.aborted) setLoaded({ userId, record: data.record === null ? null : parseVaultRecord(data.record) });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setError("Could not load your vault. Check your connection and retry.");
+      });
+    return () => controller.abort();
+  }, [open, userId, attempt, vaultUrl]);
+
+  useEffect(() => {
+    if (hasPassphrase) void syncBackups();
+  }, [hasPassphrase, syncBackups]);
+
+  const changing = hasPassphrase || mode === "recover" || mode === "create";
+  const choose = async (next: typeof mode) => {
+    clear();
+    setLoaded(loaded);
+    setMode(next);
+    if (next === "create") {
+      const current = generation.current;
       try {
-        await setPassphrase(passphrase);
-        if (submitGeneration === submitGenerationRef.current) setValue("");
-      } catch (err) {
-        if (submitGeneration === submitGenerationRef.current) {
-          setUnlockError(err instanceof Error ? err.message : "Could not unlock your vault.");
-        }
-      } finally {
-        if (submitGeneration === submitGenerationRef.current) setLoading(false);
+        const words = await createRecoveryPhrase();
+        if (generation.current === current) setPhrase(words);
+      } catch {
+        if (generation.current === current) setError("Could not generate the recovery phrase. Try again.");
       }
-    }, 50);
+    }
+  };
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || record === undefined) return;
+    if (changing && value !== repeat) return setError("Passphrases do not match.");
+    if (mode === "create" && (!phrase || confirmation.trim().split(/\s+/).join(" ") !== phrase)) {
+      return setError("Re-enter the 24 words in their original order.");
+    }
+    const file = new FormData(event.currentTarget).get("backup");
+    const current = generation.current;
+    setBusy(true);
+    setError("");
+    try {
+      let imported;
+      if (mode === "import") {
+        if (!(file instanceof File) || !file.size || file.size > 2048) throw new Error("Choose an encrypted vault key file.");
+        imported = parseVaultRecord(JSON.parse(await file.text()));
+      }
+      if (current !== generation.current) return;
+      await setPassphrase(value, record, mode === "create" ? phrase : mode === "recover" ? confirmation : undefined, imported);
+      clear();
+    } catch (cause) {
+      if (current === generation.current) setError(cause instanceof Error ? cause.message : "Could not unlock your vault.");
+    } finally {
+      if (current === generation.current) setBusy(false);
+    }
   }
 
-  const isOpen = !hasPassphrase || isGateOpen;
-  const shouldBlur = !hasPassphrase;
-
+  const title = hasPassphrase ? "Change passphrase" : mode === "recover" ? "Recover vault"
+    : mode === "import" ? "Restore encrypted key" : record === null ? "Create a vault" : "Unlock vault";
   return (
     <>
-      {/* Render children underneath so layout is visible but blurred only when locked */}
-      <div className={shouldBlur ? "pointer-events-none select-none blur-sm brightness-50" : ""} aria-hidden={shouldBlur}>
+      <div className={hasPassphrase ? "" : "pointer-events-none select-none blur-sm brightness-50"} aria-hidden={!hasPassphrase}>
         {children}
       </div>
-
-      <Dialog open={isOpen} onOpenChange={(open) => {
-        if (!open && hasPassphrase) {
-          invalidatePendingSubmit(true);
+      {hasPassphrase && backupWarning && <div className="mx-auto max-w-3xl px-4 py-2 text-sm text-amber-300" role="alert">{backupWarning}</div>}
+      <Dialog open={open} onOpenChange={next => {
+        if (!next && hasPassphrase && !busy) {
+          clear();
           setIsGateOpen(false);
-          setValue("");
-          if (passphraseError) clearPassphraseError();
         }
       }}>
-        <DialogContent
-          id="passphrase-gate-dialog"
-          className="sm:max-w-md p-8 gap-6"
-          showCloseButton={hasPassphrase}
-        >
+        <DialogContent id="passphrase-gate-dialog" className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" showCloseButton={hasPassphrase && !busy}>
           <DialogHeader>
-            <div className="mb-2 flex h-12 w-12 items-center justify-center rounded-xl border border-violet-500/30 bg-violet-500/15">
-              <KeyRound className="h-6 w-6 text-violet-400" />
-            </div>
-            <DialogTitle className="text-xl">
-              {hasPassphrase ? "Change decryption passphrase" : "Enter decryption passphrase"}
-            </DialogTitle>
-            <DialogDescription className="text-muted-foreground text-xs leading-normal">
-              {hasPassphrase
-                ? "Enter your new age passphrase. This will reset browser memory and start decrypting with the new key."
-                : "Your age passphrase is required to decrypt .meta files. It stays in browser memory only — never sent anywhere."}
-            </DialogDescription>
+            <KeyRound className="size-6 text-violet-400" />
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{record === null && mode === "default"
+              ? "Create a new key for future files or restore an existing vault. A new key cannot open files encrypted with an earlier identity."
+              : changing ? "Choose a passphrase of at least 12 characters. Keep your recovery words separate from your passphrase."
+                : "Your passphrase unlocks the encrypted vault key on this device."}</DialogDescription>
           </DialogHeader>
-
-          <form onSubmit={handleSubmit} className="flex flex-col gap-5">
-            <div className="relative">
-              <Input
-                id="passphrase-input"
-                type={showPw ? "text" : "password"}
-                placeholder={hasPassphrase ? "New age passphrase…" : "Your age passphrase…"}
-                value={value}
-                onChange={(e) => {
-                  setValue(e.target.value);
-                  setUnlockError(null);
-                  if (passphraseError) clearPassphraseError();
-                }}
-                autoFocus
-                autoComplete="off"
-                className="pr-12 h-11 text-sm rounded-lg"
-                disabled={loading}
-              />
-              <button
-                type="button"
-                onClick={() => setShowPw((p) => !p)}
-                className="absolute right-3.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
-                aria-label={showPw ? "Hide passphrase" : "Show passphrase"}
-              >
-                {showPw ? (
-                  <EyeOff className="h-4.5 w-4.5" />
-                ) : (
-                  <Eye className="h-4.5 w-4.5" />
-                )}
-              </button>
+          {record === undefined ? (
+            error ? <Button onClick={() => { setError(""); setAttempt(n => n + 1); }}>Retry</Button> : <Loader2 className="animate-spin" />
+          ) : record === null && mode === "default" ? (
+            <div className="grid gap-2">
+              <Button onClick={() => void choose("create")}>Create new vault</Button>
+              <Button variant="outline" onClick={() => void choose("import")}>Import encrypted key file</Button>
+              <Button variant="outline" onClick={() => void choose("recover")}>Use recovery phrase</Button>
             </div>
-
-            {(passphraseError || unlockError) && (
-              <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive">
-                <ShieldAlert className="mt-0.5 h-4.5 w-4.5 shrink-0" />
-                {passphraseError || unlockError}
-              </div>
-            )}
-
-            <div className="flex gap-3">
-              {hasPassphrase && (
-                <Button
-                  id="passphrase-cancel-btn"
-                  type="button"
-                  variant="outline"
-                  onClick={() => {
-                    invalidatePendingSubmit(true);
-                    setIsGateOpen(false);
-                    setValue("");
-                    if (passphraseError) clearPassphraseError();
-                  }}
-                  className="flex-1 h-11 cursor-pointer"
-                  disabled={loading}
-                >
-                  Cancel
-                </Button>
-              )}
-              <Button
-                id="passphrase-submit-btn"
-                type="submit"
-                disabled={!value.trim() || loading}
-                className="flex-1 h-11 gap-2 cursor-pointer"
-              >
-                {loading && <Loader2 className="h-4.5 w-4.5 animate-spin" />}
-                {loading ? "Unlocking…" : hasPassphrase ? "Update Key" : "Unlock"}
+          ) : (
+            <form onSubmit={submit} className="grid gap-3">
+              {mode === "create" && <div className="space-y-2">
+                <p className="text-sm">Write down these 24 words offline. Anyone with them can unlock the vault.</p>
+                <p className="rounded-lg bg-muted p-3 font-mono text-sm leading-6">{phrase || "Generating…"}</p>
+              </div>}
+              {(mode === "create" || mode === "recover") && <label className="grid gap-1 text-sm">
+                {mode === "create" ? "Confirm recovery phrase" : "Recovery phrase"}
+                <textarea required autoComplete="off" spellCheck={false} disabled={busy} value={confirmation}
+                  onChange={event => setConfirmation(event.target.value)} className="min-h-20 rounded-lg border bg-transparent p-2" />
+              </label>}
+              {mode === "import" && <Input name="backup" aria-label="Encrypted vault key" required type="file" accept=".dat,.key,.json" disabled={busy} />}
+              <Input id="passphrase-input" type="password" aria-label={changing ? "New passphrase" : "Passphrase"} required
+                autoComplete={changing ? "new-password" : "current-password"} disabled={busy} value={value}
+                placeholder={changing ? "New passphrase" : "Passphrase"} onChange={event => setValue(event.target.value)} />
+              {changing && <Input type="password" required autoComplete="new-password" aria-label="Confirm passphrase"
+                placeholder="Confirm passphrase" value={repeat} disabled={busy} onChange={event => setRepeat(event.target.value)} />}
+              <Button id="passphrase-submit-btn" type="submit" disabled={busy || (mode === "create" && !phrase)}>
+                {busy ? <Loader2 className="animate-spin" /> : hasPassphrase ? "Save passphrase" : mode === "create" ? "Create vault" : "Unlock"}
               </Button>
-            </div>
-
-            <p className="text-center text-xs text-muted-foreground">
-              Stored in memory only. Cleared on tab close or refresh.
-            </p>
-          </form>
+              {mode !== "default" && <Button variant="ghost" type="button" disabled={busy} onClick={() => void choose("default")}>Back</Button>}
+              {mode === "default" && !hasPassphrase && <Button variant="ghost" type="button" disabled={busy} onClick={() => void choose("recover")}>Use recovery phrase</Button>}
+            </form>
+          )}
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         </DialogContent>
       </Dialog>
     </>

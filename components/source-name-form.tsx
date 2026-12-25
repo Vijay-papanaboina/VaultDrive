@@ -1,5 +1,6 @@
 "use client";
 
+import { sessionFetch } from "@/lib/session-fetch";
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
@@ -23,7 +24,7 @@ export function SourceNameForm({ sourceId, name, onSaved }: {
     setSaving(true);
     setError("");
     try {
-      const response = await fetch(storageApiPath(sourceId, "name"), {
+      const response = await sessionFetch(storageApiPath(sourceId, "name"), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: value }),

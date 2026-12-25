@@ -23,33 +23,22 @@ export async function listStorageSources(ownerId: string) {
       ORDER BY created_at`,
     [ownerId],
   );
-  const ids = result.rows.filter((source) => source.provider === "s3" && source.rootFolderId).map(({ id }) => id);
-  const enabled = new Set<string>();
+  const permissions = new Map<string, { allowUploads: boolean; allowDeletes: boolean }>();
+  const ids = result.rows.filter(source => source.rootFolderId && ["s3", "gcs", "azure"].includes(source.provider)).map(source => source.id);
   if (ids.length) {
-    const { rows } = await database.query<{ id: string }>(
-      `SELECT source_id AS id FROM storage_s3_connections s3
-       WHERE source_id = ANY($1::uuid[]) AND (to_jsonb(s3)->>'allow_uploads')::boolean`,
+    const { rows } = await database.query<{ id: string; allowUploads: boolean; allowDeletes: boolean }>(
+      `SELECT source_id AS id, allow_uploads AS "allowUploads", allow_deletes AS "allowDeletes"
+       FROM storage_s3_connections WHERE source_id = ANY($1::uuid[])
+       UNION ALL SELECT source_id, allow_uploads, allow_deletes FROM storage_gcs_connections WHERE source_id = ANY($1::uuid[])
+       UNION ALL SELECT source_id, allow_uploads, allow_deletes FROM storage_azure_connections WHERE source_id = ANY($1::uuid[])`,
       [ids],
     );
-    for (const { id } of rows) enabled.add(id);
+    for (const row of rows) permissions.set(row.id, { allowUploads: row.allowUploads, allowDeletes: row.allowDeletes });
   }
-  const gcsIds = result.rows.filter((source) => source.provider === "gcs" && source.rootFolderId).map(({ id }) => id);
-  if (gcsIds.length) {
-    const { rows } = await database.query<{ id: string }>(
-      "SELECT source_id AS id FROM storage_gcs_connections WHERE source_id = ANY($1::uuid[]) AND allow_uploads",
-      [gcsIds],
-    );
-    for (const { id } of rows) enabled.add(id);
-  }
-  const azureIds = result.rows.filter((source) => source.provider === "azure" && source.rootFolderId).map(({ id }) => id);
-  if (azureIds.length) {
-    const { rows } = await database.query<{ id: string }>(
-      "SELECT source_id AS id FROM storage_azure_connections WHERE source_id = ANY($1::uuid[]) AND allow_uploads",
-      [azureIds],
-    );
-    for (const { id } of rows) enabled.add(id);
-  }
-  return result.rows.map((source) => ({ ...source, allowUploads: ["google-drive", "onedrive", "dropbox"].includes(source.provider) || enabled.has(source.id) }));
+  return result.rows.map(source => {
+    const drive = ["google-drive", "onedrive", "dropbox"].includes(source.provider);
+    return { ...source, allowUploads: drive, allowDeletes: drive, ...permissions.get(source.id) };
+  });
 }
 
 export async function getOwnedSource(ownerId: string, id: string): Promise<StorageConnection | null> {

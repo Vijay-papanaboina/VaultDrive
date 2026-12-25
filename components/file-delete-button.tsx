@@ -11,7 +11,7 @@ interface FileDeleteButtonProps {
 }
 
 export function FileDeleteButton({ target, showLabel = false, className = "" }: FileDeleteButtonProps) {
-  const { readOnly } = useStorageSource();
+  const { readOnly, canDelete } = useStorageSource();
   const { requestDelete, isDeleting, isDeleted, isUploadActive } = useFileDelete();
   const metaFileId = target.driveFile.id;
   const deleting = isDeleting(metaFileId);
@@ -21,12 +21,12 @@ export function FileDeleteButton({ target, showLabel = false, className = "" }: 
   const title = activeUpload
     ? "Finish or cancel the active upload before deleting this file"
     : deleted
-      ? "This file pair is already in Trash"
+      ? "This file pair was deleted"
       : deleting
-        ? "Moving both files to Trash"
+        ? "Deleting both files"
         : `Delete ${target.displayName}`;
 
-  if (readOnly) return null;
+  if (!canDelete) return null;
 
   return (
     <button
@@ -43,7 +43,7 @@ export function FileDeleteButton({ target, showLabel = false, className = "" }: 
       onKeyDown={(event) => event.stopPropagation()}
     >
       {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-      {showLabel && <span className="text-xs">Move to Trash</span>}
+      {showLabel && <span className="text-xs">{readOnly ? "Delete" : "Move to Trash"}</span>}
     </button>
   );
 }

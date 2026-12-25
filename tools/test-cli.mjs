@@ -1,19 +1,21 @@
 import fs from "fs";
+import { tmpdir } from "node:os";
 import path from "path";
 import { registerHooks } from "node:module";
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import assert from "node:assert/strict";
 
 
 // Core crypto libraries used to verify output
 import * as fflate from "fflate";
-import { Decrypter } from "age-encryption";
+import { Decrypter, Encrypter } from "age-encryption";
 
-const TEST_DIR = path.resolve("./ignore/test-input");
-const MIRROR_OUTPUT_DIR = path.resolve("./ignore/encrypted-output");
-const DECRYPTED_DIR = path.resolve("./ignore/decrypted-output");
+const testRoot = fs.mkdtempSync(path.join(tmpdir(), "vaultdrive-cli-"));
+const TEST_DIR = path.join(testRoot, "test-input");
+const MIRROR_OUTPUT_DIR = path.join(testRoot, "encrypted-output");
+const DECRYPTED_DIR = path.join(testRoot, "decrypted-output");
 const PASSPHRASE = "test-secure-passphrase-12345";
-const TEST_EMAIL = "test@example.com";
+const KEY_PATH = path.join(testRoot, "fixture-vault.key");
 const START_ID = 100;
 
 // Test cases grouped by directory level
@@ -41,14 +43,14 @@ registerHooks({
   },
 });
 // Use the app's browser implementation to verify the CLI's encrypted output.
-const { deriveAgeIdentity } = await import("../lib/crypto.ts");
+const { createRecoveryPhrase, recoverIdentity, wrapIdentity, unlockIdentity } = await import("../lib/vault-key.ts");
 
 async function runPackager(args, expectedFailureMessage = null) {
   return new Promise((resolve, reject) => {
     console.log(`\n🚀 Spawning vaultdrive-cli.mjs with args: ${args.join(" ")}`);
     const child = spawn("node", [
       "tools/vaultdrive-cli.mjs",
-      "-e", TEST_EMAIL,
+      "-k", KEY_PATH,
       ...args
     ], { stdio: ["pipe", "pipe", "pipe"] });
 
@@ -57,10 +59,7 @@ async function runPackager(args, expectedFailureMessage = null) {
     child.stdout.on("data", (data) => {
       output += data;
       process.stdout.write(data);
-      if (data.includes("Enter encryption passphrase:") || data.includes("Enter passphrase to derive keys:")) {
-        child.stdin.write(PASSPHRASE + "\n");
-      }
-      if (data.includes("Confirm encryption passphrase:") || data.includes("Confirm passphrase:")) {
+      if (data.includes("Enter vault passphrase:")) {
         child.stdin.write(PASSPHRASE + "\n");
         child.stdin.end();
       }
@@ -181,7 +180,7 @@ async function verifyLevel(outputLevelDir, refLevelDir, testCases, identity) {
         const dec = new Decrypter();
         dec.addIdentity(identity);
         zipBytes = await dec.decrypt(encryptedBytes);
-        report.decryption = { status: "passed", details: "Decrypted successfully using derived identity key" };
+        report.decryption = { status: "passed", details: "Decrypted successfully using unlocked vault identity" };
       } catch (decErr) {
         report.decryption = { status: "failed", details: `Decryption failed: ${decErr.message}` };
         throw decErr;
@@ -269,7 +268,7 @@ async function verifyLevel(outputLevelDir, refLevelDir, testCases, identity) {
 
         decryptedPayload = unencryptedBytes.subarray(4 + nameLen);
         
-        report.payload = { status: "passed", details: `Decrypted name "${decryptedName}" and payload successfully using derived key` };
+        report.payload = { status: "passed", details: `Decrypted name "${decryptedName}" and payload successfully using the vault identity` };
       } catch (payErr) {
         report.payload = { status: "failed", details: `Payload verification failed: ${payErr.message}` };
         throw payErr;
@@ -330,8 +329,7 @@ async function verifyLevel(outputLevelDir, refLevelDir, testCases, identity) {
 }
 
 async function verifyAllLevels(outputBaseDir, isMirrorMode) {
-  const identity = await deriveAgeIdentity(PASSPHRASE, TEST_EMAIL);
-  console.log(`🔑 Derived verification identity key: ${identity}`);
+  const identity = await unlockIdentity(JSON.parse(fs.readFileSync(KEY_PATH)), PASSPHRASE);
 
   let totalFailedIntentional = 0;
 
@@ -351,15 +349,14 @@ async function verifyAllLevels(outputBaseDir, isMirrorMode) {
 }
 
 function recreateCleanTestDir() {
-  const parentIgnoreDir = path.resolve("./ignore");
-  if (fs.existsSync(parentIgnoreDir)) {
-    fs.rmSync(parentIgnoreDir, { recursive: true, force: true });
+  for (const directory of [TEST_DIR, MIRROR_OUTPUT_DIR, DECRYPTED_DIR]) {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
   fs.mkdirSync(TEST_DIR, { recursive: true });
   fs.mkdirSync(MIRROR_OUTPUT_DIR, { recursive: true });
   fs.mkdirSync(DECRYPTED_DIR, { recursive: true });
 
-  console.log("📦 Creating mock files inside ignore/ folder hierarchy...");
+  console.log("📦 Creating mock files in the temporary folder...");
   for (const [level, testCases] of Object.entries(TEST_LEVELS)) {
     const levelDir = path.join(TEST_DIR, level);
     fs.mkdirSync(levelDir, { recursive: true });
@@ -383,6 +380,19 @@ async function run() {
     console.log("==================================================");
     recreateCleanTestDir();
 
+    const phrase = await createRecoveryPhrase();
+    const identity = recoverIdentity(phrase);
+    assert.equal(phrase.split(" ").length, 24);
+    const record = await wrapIdentity(identity, PASSPHRASE);
+    assert.equal(await unlockIdentity(record, PASSPHRASE), identity);
+    await assert.rejects(unlockIdentity(record, "wrong passphrase"));
+    await assert.rejects(unlockIdentity({ ...record, revision: 2 }, PASSPHRASE));
+    const next = await wrapIdentity(identity, "new test passphrase", 2);
+    assert.equal(next.vaultId, record.vaultId);
+    assert.notEqual(next.salt, record.salt);
+    assert.equal(await unlockIdentity(next, "new test passphrase"), identity);
+    assert.throws(() => recoverIdentity("invalid phrase"));
+    fs.writeFileSync(KEY_PATH, JSON.stringify(record));
     await verifyStartIdValidation();
 
     await runPackager([
@@ -396,6 +406,36 @@ async function run() {
     verificationState.file4ExpectedThumb = "original-thumbn";
 
     await verifyAllLevels(MIRROR_OUTPUT_DIR, true);
+    const output = path.join(testRoot, "cli-output");
+    const meta = fs.readdirSync(MIRROR_OUTPUT_DIR).find(name => name.endsWith(".meta"));
+    for (const args of [["-f", path.join(MIRROR_OUTPUT_DIR, meta)], ["-d", MIRROR_OUTPUT_DIR]]) {
+      const result = spawnSync(process.execPath, [
+        "tools/decrypt-file.mjs", "-k", KEY_PATH, ...args, "-o", output,
+      ], { input: PASSPHRASE + "\n", encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(fs.existsSync(path.join(output, "meta", path.parse(meta).name + ".details.json")));
+    }
+    assert.equal(fs.readFileSync(path.join(output, "file1.mp4"), "utf8"), TEST_LEVELS["."][0].content);
+    const encrypt = new Encrypter();
+    encrypt.addRecipient(record.vaultId);
+    const name = Buffer.from("../escape.txt");
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(name.length);
+    const unsafe = await encrypt.encrypt(Buffer.concat([header, name]));
+    const archive = await encrypt.encrypt(fflate.zipSync({ "../../escape.txt": name }));
+    const valid = fs.readFileSync(path.join(MIRROR_OUTPUT_DIR, path.parse(meta).name));
+    for (const [file, bytes] of [["unsafe", unsafe], ["unsafe.meta", archive], ["truncated", valid.subarray(0, -1)]]) {
+      const input = path.join(testRoot, file);
+      fs.writeFileSync(input, bytes);
+      const result = spawnSync(process.execPath, [
+        "tools/decrypt-file.mjs", "-k", KEY_PATH, "-f", input, "-o", output,
+      ], { input: PASSPHRASE + "\n", encoding: "utf8" });
+      assert.equal(result.status, 1);
+      assert.ok(!fs.existsSync(path.join(testRoot, "escape.txt")));
+      assert.ok(!fs.readdirSync(output).some(name => name.endsWith(".part")));
+    }
+    assert.equal(fs.readFileSync(path.join(output, "file1.mp4"), "utf8"), TEST_LEVELS["."][0].content);
+    assert.equal(fs.readFileSync(path.join(output, "file4.mkv"), "utf8"), TEST_LEVELS["."][1].content);
     await verifyCollisionProtection();
     console.log("🟢 Phase 1 (Mirror Mode) Passed.");
 
@@ -417,8 +457,10 @@ async function run() {
     await verifyAllLevels(TEST_DIR, false);
     console.log("🟢 Phase 2 (In-Place Mode) Passed.");
 
+    fs.rmSync(testRoot, { recursive: true, force: true });
     console.log("\n🎉 ALL TEST PHASES SUCCEEDED!");
   } catch (err) {
+    fs.rmSync(testRoot, { recursive: true, force: true });
     console.error("\n❌ TEST FAILED:", err);
     process.exit(1);
   }

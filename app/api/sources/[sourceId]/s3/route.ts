@@ -2,7 +2,7 @@ import { readBoundedRequestBody } from "@/lib/bounded-request-body";
 import { getOwnedSource } from "@/lib/storage/server/connections";
 import { StorageError } from "@/lib/storage/server/error";
 import { forgetS3Access, parseS3Settings, s3WorkloadRoleArn, s3Error, verifyS3Source } from "@/lib/storage/server/s3-access";
-import { activateS3Source, getS3Settings, setS3UploadPermission } from "@/lib/storage/server/s3-connections";
+import { activateS3Source, getS3Settings, setS3Permissions } from "@/lib/storage/server/s3-connections";
 import { appOrigin, assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
 import { storageBrowsePath } from "@/lib/storage-paths";
 
@@ -30,9 +30,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
     const active = source.rootFolderId ? await getS3Settings(user.id, source.id) : null;
     if (source.rootFolderId && !active) throw new StorageError("Amazon S3 settings were not found.", 404);
     const allowUploads = form.get("allowUploads") === "on";
-    if (active && active.allowUploads === allowUploads) return redirectTo("/sources");
-    if (active && !allowUploads) {
-      if (!(await setS3UploadPermission(user.id, source.id, false))) {
+    const allowDeletes = form.get("allowDeletes") === "on";
+    if (active && active.allowUploads === allowUploads && active.allowDeletes === allowDeletes) return redirectTo("/sources");
+    if (active && (!allowUploads || active.allowUploads) && (!allowDeletes || active.allowDeletes)) {
+      if (!(await setS3Permissions(user.id, source.id, allowUploads, allowDeletes))) {
         throw new StorageError("Amazon S3 connection not found.", 404);
       }
       forgetS3Access(source.id, true);
@@ -42,7 +43,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
 
     let settings;
     try {
-      settings = active ? { ...active, allowUploads } : parseS3Settings(form);
+      settings = active ? { ...active, allowUploads, allowDeletes } : parseS3Settings(form);
     } catch {
       return redirectTo(setup + "?notice=invalid-config");
     }
@@ -57,7 +58,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
 
     request.signal.throwIfAborted();
     if (active) {
-      if (!(await setS3UploadPermission(user.id, source.id, true))) {
+      if (!(await setS3Permissions(user.id, source.id, allowUploads, allowDeletes))) {
         throw new StorageError("Amazon S3 connection not found.", 404);
       }
       forgetS3Access(source.id, true);

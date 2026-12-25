@@ -65,12 +65,10 @@ export function TransferCenter() {
   const {
     downloadItems, pauseDownload, resumeDownload, continueDownload, discardDownload, restartDownload, clearDownloadHistory,
   } = useFileDownload();
-  const { uploadItems, resumeUpload, cancelUpload, clearUploadHistory } = useFileUpload();
+  const { uploadItems, pauseUpload, resumeUpload, cancelUpload, clearUploadHistory } = useFileUpload();
   const [open, setOpen] = useState(false);
   const [direction, setDirection] = useState<"download" | "upload">("download");
   const [actionError, setActionError] = useState("");
-  const fileInput = useRef<HTMLInputElement>(null);
-  const resumeTarget = useRef<string | null>(null);
   const actionGeneration = useRef(0);
   const downloads = Object.values(downloadItems).sort((a, b) => b.startedAt - a.startedAt);
   const uploads = Object.values(uploadItems).sort((a, b) => b.startedAt - a.startedAt);
@@ -82,8 +80,6 @@ export function TransferCenter() {
     actionGeneration.current++;
     setOpen(false);
     setActionError("");
-    resumeTarget.current = null;
-    if (fileInput.current) fileInput.current.value = "";
   }, []);
   useEffect(() => registerSensitiveCleanup(reset), [registerSensitiveCleanup, reset]);
 
@@ -102,7 +98,7 @@ export function TransferCenter() {
   return (
     <>
       <Button type="button" variant="outline" size="sm" onClick={() => {
-        if (!downloads.length && uploads.length && canUpload) setDirection("upload");
+        if (canUpload && uploads.some(item => item.stage !== "complete")) setDirection("upload");
         else if (!uploads.length) setDirection("download");
         setOpen(true);
       }}>
@@ -113,7 +109,7 @@ export function TransferCenter() {
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>Transfers</DialogTitle>
-            <DialogDescription>View progress, pause downloads, and resume interrupted transfers.</DialogDescription>
+            <DialogDescription>View progress and pause or resume transfers.</DialogDescription>
           </DialogHeader>
           {canUpload && <fieldset className="flex gap-2">
             <legend className="sr-only">Transfer type</legend>
@@ -127,13 +123,6 @@ export function TransferCenter() {
               </label>
             ))}
           </fieldset>}
-          <input ref={fileInput} type="file" className="hidden" onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            const id = resumeTarget.current;
-            event.currentTarget.value = "";
-            resumeTarget.current = null;
-            if (file && id) void run(() => resumeUpload(id, file), "The upload could not resume.");
-          }} />
           <ul className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
             {visibleDirection === "download" ? downloads.map((item) => (
               <TransferRow key={item.metaFileId} name={item.filename} status={downloadLabels[item.stage]}
@@ -155,15 +144,19 @@ export function TransferCenter() {
               return <TransferRow key={item.id} name={item.filename} status={uploadLabels[item.stage]}
                 done={item.bytesUploaded} total={item.encryptedSize} error={item.error}
                 complete={item.stage === "complete"} active={uploadActive}>
-                {item.resumable && !uploadActive && <>
-                  <Button type="button" size="sm" variant="ghost" onClick={() => {
-                    resumeTarget.current = item.id;
-                    fileInput.current?.click();
-                  }}>Resume</Button>
+                {item.resumable && uploadActive && item.stage !== "finalizing" && (
+                  <Button type="button" size="sm" variant="ghost" onClick={() => pauseUpload(item.id)}>Pause</Button>
+                )}
+                {item.resumable && !uploadActive && (
+                  <Button type="button" size="sm" variant="ghost" onClick={() => void run(() => resumeUpload(item.id), "The upload could not resume.")}>
+                    {item.stage === "failed" ? "Retry" : "Resume"}
+                  </Button>
+                )}
+                {item.stage !== "complete" && item.stage !== "finalizing" && (item.resumable || item.metaFileId || uploadActive) && (
                   <Button type="button" size="sm" variant="ghost" onClick={() => void run(() => cancelUpload(item.id), "The upload could not be cancelled.")}>
                     {readOnly ? "Cancel upload" : "Cancel and remove encrypted pair"}
                   </Button>
-                </>}
+                )}
               </TransferRow>;
             })}
           </ul>

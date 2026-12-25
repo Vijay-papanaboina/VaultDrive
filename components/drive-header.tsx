@@ -46,7 +46,7 @@ export function DriveHeader() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const handleExport = () => {
-    if (source.readOnly) return;
+    if (!source.canDelete) return;
     setIsDownloadChoiceOpen(false);
     exportFilesList();
     setIsExportModalOpen(true);
@@ -147,7 +147,7 @@ export function DriveHeader() {
                   className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-white/10 hover:text-foreground transition-all cursor-pointer"
                 >
                   <KeyRound className="h-3.5 w-3.5" />
-                  <span>Re-enter Key</span>
+                  <span>Change passphrase</span>
                 </button>
               )}
 
@@ -178,14 +178,14 @@ export function DriveHeader() {
                     </span>
                   </button>
 
-                  {!source.readOnly && (
+                  {source.canDelete && (
                     <button
                       type="button"
                       onClick={() => requestDeleteMany(selectedFiles.map(({ driveFile, displayName }) => ({ driveFile, displayName })))}
                       className="flex items-center gap-1.5 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      <span>Trash selected</span>
+                      <span>{source.readOnly ? "Delete selected" : "Trash selected"}</span>
                     </button>
                   )}
 

@@ -24,7 +24,8 @@ const nextConfig: NextConfig = {
         headers: [
           { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
           { key: "X-Content-Type-Options", value: "nosniff" },
-          { key: "Referrer-Policy", value: "no-referrer" },
+          // Native POST forms need a non-null Origin for the server's CSRF check.
+          { key: "Referrer-Policy", value: "same-origin" },
           ...(process.env.VAULTDRIVE_CSP_REPORT_ONLY === "1"
             ? [{ key: "Content-Security-Policy-Report-Only", value: dryRunPolicy }]
             : []),

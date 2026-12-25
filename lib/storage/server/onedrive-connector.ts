@@ -1,3 +1,4 @@
+import { backupBytes } from "./vault-backup";
 import { readBoundedRequestBody } from "@/lib/bounded-request-body";
 import { oneDriveUrl } from "@/lib/onedrive-url";
 import type { StorageConnection } from "./connections";
@@ -13,6 +14,24 @@ export function oneDriveConnector(source: StorageConnection): StorageConnector {
 
   return {
     ...oneDriveUploads(source, graph),
+    async saveVaultKey(name, record, signal) {
+      const folder = (await graph.path("root", signal)).at(-1)!.id;
+      const existing = await graph.named(folder, name, signal).catch(error => {
+        if (error instanceof StorageError && error.status === 404) return null;
+        throw error;
+      });
+      const previous = existing ? await fetch(oneDriveUrl(existing["@microsoft.graph.downloadUrl"], "read"), {
+        signal, redirect: "error", cache: "no-store",
+      }) : undefined;
+      if (previous && !previous.ok) throw new StorageError("Cannot read OneDrive backup.", 502);
+      const body = await backupBytes(record, previous);
+      if (!body) return;
+      const path = existing ? graph.itemPath(encodeId(existing.id)) : graph.itemPath(folder) + ":/" + name + ":";
+      await graph.request(path + "/content", {
+        method: "PUT", signal, headers: { "Content-Type": "application/json", ...(existing
+          ? { "If-Match": existing.eTag } : { "If-None-Match": "*" }) }, body: new Uint8Array(body),
+      });
+    },
     breadcrumbs: graph.path,
     async listFolders(id, signal) {
       return (await graph.children(id, signal)).filter(item => item.folder).map(item => ({

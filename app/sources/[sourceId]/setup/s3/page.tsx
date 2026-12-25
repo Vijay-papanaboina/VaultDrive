@@ -1,10 +1,9 @@
 import Link from "next/link";
 import { SourceNameForm } from "@/components/source-name-form";
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { S3SetupPanel } from "@/components/s3-setup-panel";
-import { auth } from "@/lib/auth";
+import { getPageSession } from "@/lib/page-session";
 import { appOrigin } from "@/lib/storage/server/request";
 import { s3WorkloadRoleArn } from "@/lib/storage/server/s3-access";
 import { getOwnedSource } from "@/lib/storage/server/connections";
@@ -24,10 +23,7 @@ export default async function S3SetupPage({
   params: Promise<{ sourceId: string }>;
   searchParams: Promise<{ notice?: string }>;
 }) {
-  const session = await auth.api.getSession({
-    headers: await headers(),
-    query: { disableCookieCache: true },
-  });
+  const session = await getPageSession(true);
   if (!session) redirect("/");
 
   const { sourceId } = await params;
@@ -55,10 +51,10 @@ export default async function S3SetupPage({
       <Link href="/sources" className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
         <ArrowLeft className="size-4" /> Sources
       </Link>
-      <h1 className="text-2xl font-semibold">{isActive ? "Amazon S3 upload settings" : "Connect an Amazon S3 bucket"}</h1>
+      <h1 className="text-2xl font-semibold">{isActive ? "Amazon S3 permissions" : "Connect an Amazon S3 bucket"}</h1>
       <p className="mt-2 text-sm text-muted-foreground">
         {isActive
-          ? "Manage optional encrypted uploads for this connected bucket. Bucket settings cannot be changed here."
+          ? "Manage uploads and file deletion for this connected bucket."
           : "Configure access to an existing VaultDrive folder in a general purpose S3 bucket."}
       </p>
 

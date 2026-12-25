@@ -1,5 +1,5 @@
 import {
-  completeMetaUpload, completePayloadUpload, createMetaUploadSession, createPayloadDownloadSession,
+  saveDriveVaultKey, completeMetaUpload, completePayloadUpload, createMetaUploadSession, createPayloadDownloadSession,
   createPayloadUploadSession, deleteUploadPair, DriveApiError, getDriveNode, getMetaFileStream,
   listFolders, listMetaFiles, trashVaultFilePair, updateFileContent, type DriveNode,
 } from "@/lib/google-drive";
@@ -63,6 +63,9 @@ export function googleDriveConnector(source: StorageConnection & { rootFolderId:
   };
 
   return {
+    async saveVaultKey(name, record, signal) {
+      await saveDriveVaultKey(await access(), root, name, record, signal);
+    },
     async listFolders(id, signal) {
       const token = await access();
       return listFolders(token, await folder(token, id, signal), signal);

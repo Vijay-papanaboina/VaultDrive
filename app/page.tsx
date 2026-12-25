@@ -1,13 +1,9 @@
-import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { HomeSignIn } from "@/components/home-sign-in";
-import { auth } from "@/lib/auth";
+import { getPageSession } from "@/lib/page-session";
 
 export default async function HomePage() {
-  const session = await auth.api.getSession({
-    headers: await headers(),
-    query: { disableCookieCache: true },
-  });
+  const session = await getPageSession(true);
   if (session) redirect("/sources");
 
   return <HomeSignIn />;

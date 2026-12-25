@@ -8,13 +8,21 @@ VaultDrive is a client-side encrypted file browser for Google Drive, OneDrive, D
 2. **Backend (Auth and Control Layer)**: Next.js API Routes use Better Auth with PostgreSQL through a standard `pg` pool. Google sign-in authenticates the user, and a manual Drive connection stores its refresh grant separately with server-side encryption. Dropbox uses temporary download links and a server relay for encrypted upload chunks. For OneDrive, Graph tokens stay on the server and the browser receives temporary transfer URLs. For Google Drive payloads, the backend requests an exact `drive.readonly` token from the storage connection and returns that short-lived token with a validated download session. For S3, the backend assumes the customer role using a per-source External ID and sends presigned requests to the browser. For Google Cloud Storage, the Vercel workload federates into a broker service account, which impersonates the account dedicated to that source and signs generation-bound reads through IAM. Azure exchanges a source-specific Vercel OIDC assertion for an Entra access token and issues per-blob user delegation SAS URLs. The browser holds its capabilities in memory. Better Auth HTTP access-token and refresh-token paths are disabled; server-side auth APIs remain available.
 3. **Storage Layer**: Google Drive, OneDrive, and Dropbox folders and bucket object prefixes organize numbered age-encrypted payloads and `.meta` files (age-encrypted metadata zip archives). A payload is paired with a `.meta` file by sharing its folder and using the `.meta` filename without the final suffix.
 
+## Vault key architecture
+
+The browser generates a random native age X25519 identity. The 24 English BIP-39 recovery words encode its 32 private bytes directly. The public age recipient identifies the vault. The browser and CLI use the same implementation in [vault-key.ts](../lib/vault-key.ts).
+
+Format 1 derives a 32-byte wrapping key using Argon2id with a fresh 16-byte salt, 64 MiB of memory, three iterations and one lane. AES-256-GCM uses a fresh 12-byte nonce and authenticates the format, recipient, revision and salt. Unlock checks the decrypted identity against the recipient before use. Neither the recovery phrase nor the unwrapped identity is sent to the server.
+
+The database stores one primary envelope per connection. Creation is insert-only and updates compare the source, previous revision and vault ID. Each writable source gets its own backup copy followed by a main copy. A failed write leaves the revision pending for retry. A manual sync rechecks both copies. The browser can import one encrypted copy when the primary record is missing. Older envelopes retain their original passphrase.
+
 ## Shared Client Architecture
 
 The current frontend separates page-specific data discovery from shared file-browsing and decryption behavior:
 
 1. **Fetch Helpers**: `lib/drive-client.ts` centralizes source-scoped calls for breadcrumbs, subfolders, and `.meta` files. Each open source owns its query cache, and removing decrypted entries releases their thumbnail URLs.
 2. **View Shell**: `components/drive-file-browser.tsx` owns the shared file toolbar, inline search, sorting, refresh button, empty states, and `MetaGrid` rendering.
-3. **Prompt Handling**: `components/decryption-error-dialog.tsx` and `hooks/use-decryption-error-prompt.ts` own the wrong-passphrase / stop / re-enter flow for both normal and recursive pages.
+3. **Prompt Handling**: `components/decryption-error-dialog.tsx` and `hooks/use-decryption-error-prompt.ts` own the file decryption failure and retry flow for both normal and recursive pages.
 4. **Decryption Helpers**: `lib/meta-decryption.ts` centralizes the shared worker/decrypt/update helpers used by `useMetaFiles` and `useRecursiveMetaFiles`.
 5. **Download Pipeline**: Individual and selected-file downloads share configurable limits, defaulting to three active files and four ordered bounded range requests per file. Both limits can be set from one to six. `components/file-download-provider.tsx` uses the random-access age reader to fetch authenticated encrypted records directly from the connected provider, validate the CLI-compatible filename header, and write bounded plaintext chunks to disk when the browser supports the File System Access API. Pausing aborts the current requests and frees its queue slot after pending reads and disk writes settle. Resuming continues from the committed plaintext offset, retaining the destination and progress until completion or session cleanup. Browsers without direct file access retain decrypted chunks in memory for the final Blob download.
 6. **Metadata Edit Pipeline**: `MetaDetailModal` edits the in-memory `details.json` object and thumbnail bytes, `lib/crypto.ts` creates a new ZIP and age ciphertext in the browser, and `PUT /api/sources/{sourceId}/meta/[fileId]` replaces only the existing `.meta` file content through the authenticated Drive API.
@@ -44,7 +52,7 @@ sequenceDiagram
     
     User->>PassphraseGate: Enters Passphrase
     PassphraseGate->>Client (React): setPassphrase(password)
-    Client (React)->>Client (React): deriveAgeIdentity (Argon2id) -> X25519 Key
+    Client (React)->>Client (React): Argon2id -> unwrap authenticated vault identity
     Client (React)->>Client (React): Store identityRef in Memory
     Client (React)->>PassphraseGate: hasPassphrase = true
     PassphraseGate-->>User: Grant Access & Render Shared Browser View
@@ -108,9 +116,9 @@ sequenceDiagram
 
 ## Security Guarantees
 - The passphrase is never transmitted to the server or Google Drive.
-- Metadata saves send only age-encrypted `.meta` bytes to the server. The server never receives plaintext `details.json`, thumbnail bytes, or the derived identity.
+- Metadata saves send only age-encrypted `.meta` bytes to the server. The server never receives plaintext `details.json`, thumbnail bytes, or the private identity.
 - Metadata saves update the existing `.meta` file's content only. The paired original payload and all Google Drive file naming/parent metadata remain untouched.
-- The `identityRef` derived from the passphrase is held strictly in memory and clears on reload or when the key is explicitly replaced or cleared.
+- The unwrapped `identityRef` is held strictly in memory and clears on reload or when the key is explicitly replaced or cleared.
 - The `.meta` blobs and payloads stored in Google Drive are completely opaque. Metadata is a zip containing JSON and thumbnails, while payloads contain a filename header and file bytes; both are encrypted using `age-encryption`.
 - The payload endpoint is authenticated `POST /api/sources/{sourceId}/payload/{metaId}` and returns session JSON only. `GET` returns 405. The backend never fetches or relays the encrypted payload bytes.
 - The backend mints a short-lived token requesting exactly `https://www.googleapis.com/auth/drive.readonly` and validates that Google returned exactly that scope. Only this read-only token is returned to the browser, held in the per-download or per-preview source closure, and cleared when the source closes or its parent aborts. It is not stored in localStorage, sessionStorage, OPFS, or React Query. Refresh tokens and write-capable credentials remain server-side.
@@ -123,7 +131,7 @@ sequenceDiagram
 ## Search Pipeline
 
 Searching requires local decryption of the encrypted `.meta` files.
-1. When folders are browsed, the client decrypts `.meta` files and caches the output in React Query.
+1. Each source and login session shares folder listings across browsing and recursive search. A 64 MiB memory cache holds encrypted `.meta` bytes for re-entry. Locking removes decrypted details and thumbnail URLs. Leaving the source, signing out or reloading clears the cache.
 2. The normal folder view and recursive search view both reuse the same local browser shell for search, sorting, refresh, and `MetaGrid` rendering.
-3. The recursive search page discovers subfolders and fetches their metadata in bounded batches, showing results while it works. Both folder views reuse decrypted entries only when their provider revision and listing fields still match.
+3. Refresh reloads the folder listing, or the subtree during recursive search. Both views reuse entries only when the provider revision and listing fields still match. New, changed and failed entries are fetched again. Removed entries disappear from the listing.
 4. The `GlobalSearchModal` utilizes `Fuse.js` to execute real-time, space-insensitive fuzzy matching across the decrypted React Query memory cache.

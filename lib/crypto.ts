@@ -2,9 +2,7 @@
 
 import { Decrypter, Encrypter, identityToRecipient } from "age-encryption";
 import { unzipSync, zipSync, type UnzipFileInfo } from "fflate";
-import { bech32 } from "@scure/base";
 import type { MetaDetails } from "@/types";
-import { argon2id } from "hash-wasm";
 import {
   MAX_ENCRYPTED_METADATA_BYTES as MAX_META_ARCHIVE_BYTES,
   MAX_METADATA_DETAILS_BYTES as MAX_META_DETAILS_BYTES,
@@ -143,23 +141,6 @@ function decodePayloadFilename(filenameBytes: Uint8Array): string {
   }
 
   return filename;
-}
-
-/**
- * Derive deterministic X25519 identity keypair matching the browser implementation.
- */
-export async function deriveAgeIdentity(passphrase: string, email: string): Promise<string> {
-  const privateKeyBytes = await argon2id({
-    password: passphrase,
-    salt: email,
-    iterations: 3,
-    memorySize: 65536,
-    hashLength: 32,
-    parallelism: 1,
-    outputType: "binary",
-  });
-
-  return bech32.encodeFromBytes("AGE-SECRET-KEY-", privateKeyBytes).toUpperCase();
 }
 
 /**

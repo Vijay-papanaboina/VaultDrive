@@ -154,7 +154,7 @@ export function SourceActions({
             <>
               <DropdownMenuItem render={<Link href={setupPath} />}>
                 <Settings2 aria-hidden="true" />
-                Upload settings
+                Storage permissions
               </DropdownMenuItem>
               <DropdownMenuSeparator />
             </>

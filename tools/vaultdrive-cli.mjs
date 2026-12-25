@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "fs";
 import path from "path";
-import argon2 from "argon2";
+import { unlockIdentity } from "../lib/vault-key.ts";
 import readline from "readline";
 import { Writable, Readable } from "stream";
 import { pipeline } from "stream/promises";
@@ -9,34 +9,7 @@ import { pipeline } from "stream/promises";
 
 // Load ES module dependencies from root
 import * as fflate from "fflate";
-import { bech32 } from "@scure/base";
 import { Encrypter, identityToRecipient } from "age-encryption";
-
-const DEFAULT_EMAIL = "";
-
-function askEmail(query) {
-  return new Promise((resolve) => {
-    if (!process.stdin.isTTY) {
-      const rl = readline.createInterface({
-        input: process.stdin,
-        output: new Writable({ write: () => {} })
-      });
-      rl.on("line", (line) => {
-        rl.close();
-        resolve(line.trim());
-      });
-      return;
-    }
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout
-    });
-    rl.question(query, (answer) => {
-      rl.close();
-      resolve(answer.trim());
-    });
-  });
-}
 
 /**
  * Secure password input using terminal raw mode.
@@ -92,25 +65,10 @@ function askPassphrase(query) {
   });
 }
 
-/**
- * Derive deterministic X25519 identity keypair matching the browser implementation.
- */
-async function deriveAgeKeys(passphrase, email) {
-  const privateKeyBytes = await argon2.hash(passphrase, {
-    raw: true,
-    salt: Buffer.from(email),
-    timeCost: 3,
-    memoryCost: 65536,
-    hashLength: 32,
-    parallelism: 1,
-    type: argon2.argon2id,
-  });
-
-  // Encode to Bech32 matching age specification (uppercase prefix)
-  const identity = bech32.encodeFromBytes("AGE-SECRET-KEY-", privateKeyBytes).toUpperCase();
-  const recipient = await identityToRecipient(identity);
-
-  return { identity, recipient };
+async function unlockVault(keyFile) {
+  if (!keyFile || fs.statSync(keyFile).size > 2048) throw new Error("Provide an encrypted vault key with --vault-key.");
+  const record = JSON.parse(fs.readFileSync(keyFile, "utf8"));
+  return unlockIdentity(record, await askPassphrase("Enter vault passphrase: "));
 }
 
 function printUsage() {
@@ -128,8 +86,7 @@ Options:
   --output, -o      (Optional) Directory where mirrored encrypted structure is written.
                     If omitted, encrypts in-place inside 'encrypted/' folders.
   --start-id, -s    Starting ID number for file naming (increments globally for each file)
-  --email, -e       Account email address for Argon2id salt derivation
-  --keys, -k        Derive and display Public/Private keys from a passphrase, then exit
+  --vault-key, -k   Encrypted vault key file exported from VaultDrive
   --help, -h        Display this help message
 `);
 }
@@ -139,8 +96,7 @@ async function main() {
   let inputDir = "";
   let outputDir = "";
   let startIdStr = "";
-  let email = DEFAULT_EMAIL;
-  let deriveOnly = false;
+  let keyFile = "";
   let showHelp = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -150,10 +106,8 @@ async function main() {
       outputDir = args[++i];
     } else if (args[i] === "--start-id" || args[i] === "-s") {
       startIdStr = args[++i];
-    } else if (args[i] === "--email" || args[i] === "-e") {
-      email = args[++i];
-    } else if (args[i] === "--keys" || args[i] === "-k") {
-      deriveOnly = true;
+    } else if (args[i] === "--vault-key" || args[i] === "-k") {
+      keyFile = args[++i];
     } else if (args[i] === "--help" || args[i] === "-h") {
       showHelp = true;
     }
@@ -162,34 +116,6 @@ async function main() {
   // 1. Handle help message
   if (showHelp) {
     printUsage();
-    process.exit(0);
-  }
-
-  // Ensure email is resolved
-  if (!email || !email.trim()) {
-    email = await askEmail("Enter account email: ");
-    if (!email || !email.trim()) {
-      console.error("\nError: Account email is required for key derivation.");
-      process.exit(1);
-    }
-  }
-
-  // 2. Handle key derivation mode
-  if (deriveOnly) {
-    const passphrase = await askPassphrase("Enter passphrase to derive keys: ");
-    if (!passphrase || !passphrase.trim()) {
-      console.error("\nError: Passphrase cannot be empty.");
-      process.exit(1);
-    }
-    const confirm = await askPassphrase("Confirm passphrase: ");
-    if (passphrase !== confirm) {
-      console.error("\nError: Passphrases do not match.");
-      process.exit(1);
-    }
-    console.log("\nDeriving keys with Argon2id...");
-    const { identity, recipient } = await deriveAgeKeys(passphrase.trim(), email.trim());
-    console.log(`Derived Public Key (Recipient):  ${recipient}`);
-    console.log(`Derived Private Key (Identity):  ${identity}`);
     process.exit(0);
   }
 
@@ -219,20 +145,7 @@ async function main() {
       : path.resolve(inputDir, outputDir);
   }
 
-  // Ask for passphrase securely
-  const passphrase = await askPassphrase("Enter encryption passphrase: ");
-  if (!passphrase || !passphrase.trim()) {
-    console.error("\nError: Passphrase cannot be empty.");
-    process.exit(1);
-  }
-  const confirm = await askPassphrase("Confirm encryption passphrase: ");
-  if (passphrase !== confirm) {
-    console.error("\nError: Passphrases do not match.");
-    process.exit(1);
-  }
-
-  // Derive keys silently for the packaging run
-  const { recipient } = await deriveAgeKeys(passphrase.trim(), email.trim());
+  const recipient = await identityToRecipient(await unlockVault(keyFile));
 
   console.log(`Scanning directory recursively: ${inputDir}`);
   const state = { currentId };

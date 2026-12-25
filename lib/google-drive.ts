@@ -1401,3 +1401,38 @@ export async function getDriveNode(accessToken: string, fileId: string, signal?:
   }
   return value;
 }
+
+export async function saveDriveVaultKey(
+  token: string, root: string, name: string, record: import("./vault-record").VaultRecord, signal: AbortSignal,
+) {
+  const { backupBytes } = await import("@/lib/storage/server/vault-backup");
+  const query = `'${escapeDriveQueryValue(root)}' in parents and trashed = false and name = '${escapeDriveQueryValue(name)}'`;
+  const files = await listAll(token, query, "id,name,parents,mimeType", signal);
+  if (files.length > 1) throw new DriveApiError("Duplicate vault backups.", 409);
+  const existing = files[0];
+  if (existing) {
+    const node = await getDriveNode(token, existing.id, signal);
+    if (node.parents?.length !== 1 || node.parents[0] !== root || node.name !== name || node.trashed ||
+      node.mimeType !== "application/json") throw new DriveApiError("Invalid vault backup.", 409);
+  }
+  const previous = existing ? await driveGet(token, "/files/" + existing.id, { alt: "media" }, {}, signal) : undefined;
+  const bytes = await backupBytes(record, previous);
+  if (!bytes) return;
+  const boundary = "vaultdrive-" + crypto.randomUUID();
+  const content = existing ? new Uint8Array(bytes) : [
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
+    JSON.stringify({ name, parents: [root], mimeType: "application/json" }),
+    `\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n`,
+    new TextDecoder().decode(bytes),
+    `\r\n--${boundary}--\r\n`,
+  ].join("");
+  const response = await fetch(driveUploadUrl(existing ? "/files/" + existing.id : "/files", {
+    uploadType: existing ? "media" : "multipart",
+  }), {
+    method: existing ? "PATCH" : "POST", signal, redirect: "error", cache: "no-store",
+    headers: { ...authHeaders(token), "Content-Type": existing ? "application/json" : "multipart/related; boundary=" + boundary },
+    body: content,
+  });
+  if (!response.ok) throw new DriveApiError("Could not save the vault backup.", response.status);
+  await response.body?.cancel();
+}

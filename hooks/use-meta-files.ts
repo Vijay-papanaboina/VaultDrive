@@ -24,7 +24,6 @@ interface UseMetaFilesResult {
   error: string | null;     // top-level error (list fetch failed etc.)
   refetch: () => void;
   cancelDecryption: () => void;
-  refreshKey: number;
 }
 
 export function useMetaFiles(
@@ -32,15 +31,14 @@ export function useMetaFiles(
   initialFiles?: DriveMetaFile[]
 ): UseMetaFilesResult {
   const { hasPassphrase, keyVersion, getPassphrase, registerSensitiveCleanup, setDismissedPassphraseError } = useCrypto();
-  const { sourceId } = useStorageSource();
+  const { sourceId, encryptedMeta } = useStorageSource();
   const queryClient = useQueryClient();
-  const [refreshKey, setRefreshKey] = useState(0);
 
-  const { data: driveFiles, error: listError, isLoading: isListLoading } = useQuery<DriveMetaFile[]>({
-    queryKey: ["meta-list", folderId, keyVersion, refreshKey],
+  const { data: driveFiles, error: listError, isFetching: isListLoading, dataUpdatedAt } = useQuery<DriveMetaFile[]>({
+    queryKey: ["meta-list", folderId],
     queryFn: ({ signal }) => fetchMetaList(sourceId, folderId, signal),
     enabled: !!folderId && hasPassphrase,
-    initialData: refreshKey === 0 ? initialFiles : undefined,
+    initialData: initialFiles,
   });
 
   const [files, setFiles] = useState<ProgressiveMetaFile[]>([]);
@@ -77,10 +75,13 @@ export function useMetaFiles(
     cancelRequestedRef.current = false;
     setDecryptError(null);
     setDismissedPassphraseError(false);
-    queryClient.removeQueries({ queryKey: ["meta-list", folderId] });
-    queryClient.removeQueries({ queryKey: ["subfolders", folderId] });
-    setRefreshKey((k) => k + 1);
-  }, [queryClient, folderId, setDecryptError, setRefreshKey, setDismissedPassphraseError]);
+    for (const file of latestFilesRef.current) {
+      if (file.decryptError) encryptedMeta.delete(file.driveFile.id);
+    }
+    for (const prefix of ["meta-list", "subfolders", "breadcrumbs"]) {
+      void queryClient.invalidateQueries({ queryKey: [prefix, folderId] });
+    }
+  }, [queryClient, folderId, encryptedMeta, setDismissedPassphraseError]);
 
   const cancelDecryption = useCallback(() => {
     cancelRequestedRef.current = true;
@@ -113,7 +114,16 @@ export function useMetaFiles(
     const decryptionAbort = new AbortController();
     decryptionAbortRef.current = decryptionAbort;
     const decryptedQueryKey = ["decrypted-folder", folderId];
-    const filesToDecrypt = sortDriveFilesNewestFirst(driveFiles);
+    const listing = sortDriveFilesNewestFirst(driveFiles);
+    const currentFiles = reconcileMetadataCache(listing, queryClient.getQueryData(decryptedQueryKey));
+    const filesToDecrypt = currentFiles.filter(file => !file.decrypted).map(file => file.driveFile);
+    const publishListing = () => {
+      setFiles(currentFiles);
+      queryClient.setQueryData(decryptedQueryKey, currentFiles);
+      setIsDecrypting(filesToDecrypt.length > 0);
+    };
+    publishListing();
+    if (!filesToDecrypt.length) return;
 
     const updateFileStatus = (fileId: string, status: DecryptionStatus) => {
       if (cancelled || cancelRequestedRef.current) return;
@@ -131,7 +141,7 @@ export function useMetaFiles(
     };
 
     // Worker pool setup: dynamically capped at number of logical CPU cores (between 2 and 10)
-    const workerCount = Math.min(navigator.hardwareConcurrency || 2, 10);
+    const workerCount = Math.min(navigator.hardwareConcurrency || 2, 10, filesToDecrypt.length);
     const workers: Worker[] = [];
     for (let i = 0; i < workerCount; i++) {
       const worker = new Worker(new URL("../lib/decrypt.worker.ts", import.meta.url));
@@ -142,9 +152,6 @@ export function useMetaFiles(
     let nextJobIndex = 0;
 
     async function downloader() {
-      // Map initial files to decrypt
-      const currentFiles = queryClient.getQueryData<ProgressiveMetaFile[]>(decryptedQueryKey) || [];
-
       while (
         nextJobIndex < filesToDecrypt.length &&
         !cancelled &&
@@ -154,8 +161,6 @@ export function useMetaFiles(
         if (index >= filesToDecrypt.length) break;
 
         const file = filesToDecrypt[index];
-        const match = currentFiles.find((f) => f.driveFile.id === file.id);
-        if (match && match.decrypted) continue;
 
         try {
           updateFileStatus(file.id, "downloading");
@@ -165,7 +170,9 @@ export function useMetaFiles(
           activeFetches.add(controller);
           let bytes: Uint8Array;
           try {
-            bytes = await fetchMetaBytes(sourceId, file.id, controller.signal);
+            const cached = encryptedMeta.get(file);
+            bytes = cached ?? await fetchMetaBytes(sourceId, file.id, controller.signal);
+            if (!cached && !cancelled && !cancelRequestedRef.current) encryptedMeta.set(file, bytes);
           } finally {
             activeFetches.delete(controller);
           }
@@ -215,26 +222,15 @@ export function useMetaFiles(
     }
 
     async function processDecryption() {
-      const cached = queryClient.getQueryData<ProgressiveMetaFile[]>(decryptedQueryKey);
-      const currentFiles = reconcileMetadataCache(filesToDecrypt, cached);
-
-      setFiles(currentFiles);
-      queryClient.setQueryData(decryptedQueryKey, currentFiles);
-
-      const firstUndecryptedIdx = currentFiles.findIndex((f) => !f.decrypted);
-      if (firstUndecryptedIdx === -1) {
-        setIsDecrypting(false);
-        return;
-      }
-
-      setIsDecrypting(true);
       setDecryptError(null);
 
       // Start DOWNLOAD_CONCURRENCY concurrent download routines
-      const pool = Array.from({ length: DOWNLOAD_CONCURRENCY }).map(() => downloader());
+      const pool = Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, filesToDecrypt.length) }).map(() => downloader());
       await Promise.all(pool);
 
       if (!cancelled && !cancelRequestedRef.current) setIsDecrypting(false);
+      workers.forEach(worker => worker.terminate());
+      if (activeWorkersRef.current === workers) activeWorkersRef.current = [];
     }
 
     processDecryption();
@@ -256,7 +252,8 @@ export function useMetaFiles(
     driveFiles,
     getPassphrase,
     queryClient,
-    refreshKey,
+    dataUpdatedAt,
+    encryptedMeta,
   ]);
 
   const queryError = listError || decryptError;
@@ -271,6 +268,5 @@ export function useMetaFiles(
     error: errorMsg,
     refetch,
     cancelDecryption,
-    refreshKey,
   };
 }

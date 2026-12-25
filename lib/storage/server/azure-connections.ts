@@ -11,6 +11,7 @@ export interface AzureSettings {
   container: string;
   prefix: string;
   allowUploads: boolean;
+  allowDeletes: boolean;
 }
 
 export function parseAzureSettings(form: URLSearchParams): AzureSettings {
@@ -25,7 +26,7 @@ export function parseAzureSettings(form: URLSearchParams): AzureSettings {
         prefix.split("/").includes(AZURE_STAGING.slice(0, -1))))) {
     throw new StorageError("Enter a valid Azure tenant, client ID, account, container, and prefix.", 400);
   }
-  return { tenantId, clientId, account, container, prefix: prefix ? prefix + "/" : "", allowUploads: form.get("allowUploads") === "on" };
+  return { tenantId, clientId, account, container, prefix: prefix ? prefix + "/" : "", allowUploads: form.get("allowUploads") === "on", allowDeletes: form.get("allowDeletes") === "on" };
 }
 
 export async function createPendingAzureSource(ownerId: string) {
@@ -49,17 +50,17 @@ export async function activateAzureSource(ownerId: string, id: string, settings:
        WHERE id = $1 AND owner_id = $2 AND provider = 'azure' AND root_folder_id IS NULL
          AND created_at > now() - interval '1 hour' RETURNING id
      )
-     INSERT INTO storage_azure_connections (source_id, tenant_id, client_id, account, container, prefix, allow_uploads)
-     SELECT id, $4, $5, $6, $7, $8, $9 FROM activated`,
+     INSERT INTO storage_azure_connections (source_id, tenant_id, client_id, account, container, prefix, allow_uploads, allow_deletes)
+     SELECT id, $4, $5, $6, $7, $8, $9, $10 FROM activated`,
     [id, ownerId, settings.account + "/" + settings.container + (settings.prefix ? "/" + settings.prefix.slice(0, -1) : ""),
-      settings.tenantId, settings.clientId, settings.account, settings.container, settings.prefix, settings.allowUploads],
+      settings.tenantId, settings.clientId, settings.account, settings.container, settings.prefix, settings.allowUploads, settings.allowDeletes],
   );
   return rowCount === 1;
 }
 
 export async function getAzureSettings(ownerId: string, sourceId: string): Promise<AzureSettings | null> {
   const { rows } = await database.query<AzureSettings>(
-    `SELECT azure.tenant_id AS "tenantId", azure.client_id AS "clientId", azure.account, azure.container, azure.prefix, azure.allow_uploads AS "allowUploads"
+    `SELECT azure.tenant_id AS "tenantId", azure.client_id AS "clientId", azure.account, azure.container, azure.prefix, azure.allow_uploads AS "allowUploads", azure.allow_deletes AS "allowDeletes"
      FROM storage_azure_connections azure JOIN storage_connections source ON source.id = azure.source_id
      WHERE source.id = $1 AND source.owner_id = $2 AND source.provider = 'azure' AND source.root_folder_id IS NOT NULL`,
     [sourceId, ownerId],
@@ -67,11 +68,11 @@ export async function getAzureSettings(ownerId: string, sourceId: string): Promi
   return rows[0] ?? null;
 }
 
-export async function setAzureUploadPermission(ownerId: string, sourceId: string, enabled: boolean) {
+export async function setAzurePermissions(ownerId: string, sourceId: string, allowUploads: boolean, allowDeletes: boolean) {
   const { rowCount } = await database.query(
-    `UPDATE storage_azure_connections azure SET allow_uploads = $3
+    `UPDATE storage_azure_connections azure SET allow_uploads = $3, allow_deletes = $4
      FROM storage_connections source WHERE azure.source_id = source.id AND source.id = $1 AND source.owner_id = $2`,
-    [sourceId, ownerId, enabled],
+    [sourceId, ownerId, allowUploads, allowDeletes],
   );
   return rowCount === 1;
 }

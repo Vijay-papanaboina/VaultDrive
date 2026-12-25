@@ -25,6 +25,7 @@ export function FolderView({ folderId }: FolderViewProps) {
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const { sourceId, canUpload } = useStorageSource();
   const {
+    hasPassphrase,
     clearPassphrase,
     dismissedPassphraseError,
     setDismissedPassphraseError,
@@ -37,7 +38,6 @@ export function FolderView({ folderId }: FolderViewProps) {
     error: metaError,
     refetch,
     cancelDecryption,
-    refreshKey,
   } = useMetaFiles(folderId);
 
   const {
@@ -45,9 +45,9 @@ export function FolderView({ folderId }: FolderViewProps) {
     isLoading: isFoldersLoading,
     error: foldersError,
   } = useQuery<DriveFolder[]>({
-    queryKey: ["subfolders", folderId, refreshKey],
+    queryKey: ["subfolders", folderId],
     queryFn: ({ signal }) => fetchSubfolders(sourceId, folderId, signal),
-    enabled: !!folderId,
+    enabled: !!folderId && hasPassphrase,
   });
 
   const {
@@ -55,9 +55,9 @@ export function FolderView({ folderId }: FolderViewProps) {
     isLoading: isPathLoading,
     error: pathError,
   } = useQuery<BreadcrumbItem[]>({
-    queryKey: ["breadcrumbs", folderId, refreshKey],
+    queryKey: ["breadcrumbs", folderId],
     queryFn: ({ signal }) => fetchBreadcrumbs(sourceId, folderId, signal),
-    enabled: !!folderId,
+    enabled: !!folderId && hasPassphrase,
   });
 
   const relativePath = breadcrumbsToRelativePath(breadcrumbs);
@@ -121,7 +121,7 @@ export function FolderView({ folderId }: FolderViewProps) {
 
       <DecryptionErrorDialog
         open={decryptPrompt.isOpen}
-        description="Some files in this folder could not be decrypted. This might be due to a wrong passphrase. Would you like to re-enter it?"
+        description="Some files in this folder could not be decrypted. They may belong to another vault or be damaged."
         onOpenChange={decryptPrompt.setIsOpen}
         onCancel={decryptPrompt.dismiss}
         onStop={decryptPrompt.stop}
@@ -132,7 +132,6 @@ export function FolderView({ folderId }: FolderViewProps) {
           folderId={folderId}
           open={isUploadOpen}
           onOpenChange={setIsUploadOpen}
-          onUploaded={refetch}
         />
       )}
     </div>

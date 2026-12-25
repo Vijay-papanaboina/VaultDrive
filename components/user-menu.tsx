@@ -4,7 +4,6 @@ import { useState, useEffect, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { signOut, useSession } from "@/lib/auth-client";
 import { useCrypto } from "@/hooks/use-crypto";
-import { identityToRecipient } from "age-encryption";
 import {
   DropdownMenuCheckboxItem,
   DropdownMenu,
@@ -13,122 +12,39 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { KeyRound, Copy, Check, Eye, EyeOff, LogOut, Shield, SlidersHorizontal } from "lucide-react";
+import { KeyRound, Copy, Check, LogOut, Shield, SlidersHorizontal } from "lucide-react";
 import { useMediaPreview } from "@/components/media-preview-provider";
 import { useStorageSource } from "@/hooks/use-storage-source";
 import { DownloadSettingsDialog } from "@/components/download-settings-dialog";
 
-interface AgeKeysDialogProps {
-  isOpen: boolean;
-  onClose: () => void;
-  identity: string;
-}
-
-function AgeKeysDialog({ isOpen, onClose, identity }: AgeKeysDialogProps) {
-  const [recipient, setRecipient] = useState<string>("");
-  const [showPrivateKey, setShowPrivateKey] = useState(false);
-  const [copiedPublic, setCopiedPublic] = useState(false);
-  const [copiedPrivate, setCopiedPrivate] = useState(false);
-
-  useEffect(() => {
-    if (isOpen && identity) {
-      identityToRecipient(identity)
-        .then(setRecipient)
-        .catch(console.error);
-    }
-  }, [isOpen, identity]);
-
-  const copyToClipboard = async (text: string, type: "public" | "private") => {
-    try {
-      await navigator.clipboard.writeText(text);
-      if (type === "public") {
-        setCopiedPublic(true);
-        setTimeout(() => setCopiedPublic(false), 2000);
-      } else {
-        setCopiedPrivate(true);
-        setTimeout(() => setCopiedPrivate(false), 2000);
-      }
-    } catch (err) {
-      console.error("Failed to copy text: ", err);
-    }
-  };
-
+function VaultKeyDialog({ onClose }: { onClose: () => void }) {
+  const { vaultId, exportVault, syncBackups, backupWarning } = useCrypto();
+  const [copied, setCopied] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   return (
-    <Dialog open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent id="age-keys-dialog" className="sm:max-w-md border-white/10 bg-background/95 backdrop-blur-xl">
+    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-xl border border-violet-500/30 bg-violet-500/15">
-            <KeyRound className="h-5 w-5 text-violet-400" />
-          </div>
-          <DialogTitle className="text-foreground">Your Derived Age Keys</DialogTitle>
-          <DialogDescription className="text-muted-foreground text-xs leading-normal">
-            These keys are deterministically generated from your passphrase. Use them with the VaultDrive CLI tool to encrypt your files.
-          </DialogDescription>
+          <DialogTitle>Vault key</DialogTitle>
+          <DialogDescription>Use the encrypted key file with the CLI or to restore your vault.</DialogDescription>
         </DialogHeader>
-
-        <div className="flex flex-col gap-4 py-2">
-          {/* Public Key */}
-          <div className="flex flex-col gap-1.5">
-            <label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
-              Public Key (Recipient)
-            </label>
-            <div className="relative flex items-center">
-              <input
-                readOnly
-                value={recipient || "Generating..."}
-                className="w-full rounded-lg border border-white/8 bg-white/3 py-2 pl-3 pr-10 font-mono text-xs text-foreground focus-visible:outline-none"
-              />
-              <button
-                id="copy-public-key-btn"
-                onClick={() => copyToClipboard(recipient, "public")}
-                disabled={!recipient}
-                className="absolute right-2 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                title="Copy public key"
-              >
-                {copiedPublic ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-              </button>
-            </div>
-          </div>
-
-          {/* Private Key */}
-          <div className="flex flex-col gap-1.5">
-            <label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
-              Private Key (Identity)
-            </label>
-            <div className="relative flex items-center">
-              <input
-                readOnly
-                type={showPrivateKey ? "text" : "password"}
-                value={identity}
-                className="w-full rounded-lg border border-white/8 bg-white/3 py-2 pl-3 pr-20 font-mono text-xs text-foreground focus-visible:outline-none"
-              />
-              <div className="absolute right-2 flex items-center gap-2">
-                <button
-                  id="toggle-private-key-btn"
-                  onClick={() => setShowPrivateKey(!showPrivateKey)}
-                  className="text-muted-foreground hover:text-foreground"
-                  title={showPrivateKey ? "Hide private key" : "Show private key"}
-                >
-                  {showPrivateKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-                <button
-                  id="copy-private-key-btn"
-                  onClick={() => copyToClipboard(identity, "private")}
-                  className="text-muted-foreground hover:text-foreground"
-                  title="Copy private key"
-                >
-                  {copiedPrivate ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="mt-2 text-[11px] text-amber-400 bg-amber-500/5 border border-amber-500/20 rounded-lg p-2.5 leading-normal">
-          <strong>Security Warning:</strong> Never share your Private Key with anyone. It can be used to decrypt all your metadata files.
-        </div>
+        <label className="text-sm">Public age recipient
+          <span className="mt-1 flex items-center gap-2">
+            <input readOnly value={vaultId ?? ""} className="min-w-0 flex-1 rounded-lg border bg-transparent p-2 font-mono text-xs" />
+            <button aria-label="Copy public recipient" onClick={() => {
+              if (vaultId) void navigator.clipboard.writeText(vaultId).then(() => setCopied(true)).catch(() => setCopied(false));
+            }}>{copied ? <Check className="size-4" /> : <Copy className="size-4" />}</button>
+          </span>
+        </label>
+        <Button onClick={exportVault}>Export encrypted vault key</Button>
+        <Button variant="outline" disabled={syncing} onClick={async () => {
+          setSyncing(true);
+          try { await syncBackups(true); } finally { setSyncing(false); }
+        }}>{syncing ? "Checking backups…" : "Verify and sync key backups"}</Button>
+        {backupWarning && <p role="alert" className="text-sm text-amber-300">{backupWarning}</p>}
       </DialogContent>
     </Dialog>
   );
@@ -138,13 +54,13 @@ export function UserMenu() {
   const router = useRouter();
   const source = useStorageSource();
   const { data: session } = useSession();
-  const { getPassphrase, clearPassphrase } = useCrypto();
+  const { hasPassphrase, clearPassphrase, registerSensitiveCleanup } = useCrypto();
   const { encryptedPreviewDiskCacheEnabled, setEncryptedPreviewDiskCacheEnabled } = useMediaPreview();
   const mounted = useSyncExternalStore(() => () => {}, () => true, () => false);
   const [isKeysOpen, setIsKeysOpen] = useState(false);
   const [isDownloadSettingsOpen, setIsDownloadSettingsOpen] = useState(false);
   const user = session?.user;
-  const identity = getPassphrase();
+  useEffect(() => registerSensitiveCleanup(() => setIsKeysOpen(false)), [registerSensitiveCleanup]);
 
   if (!mounted || !user) return null;
 
@@ -177,7 +93,7 @@ export function UserMenu() {
           <DropdownMenuItem className="gap-2 text-muted-foreground" disabled>
             <Shield className="h-3.5 w-3.5" />
             {source.readOnly
-              ? source.canUpload ? "Encrypted uploads enabled" : "Read-only storage access"
+              ? source.canUpload && source.canDelete ? "Uploads and deletion enabled" : source.canDelete ? "Deletion enabled" : source.canUpload ? "Encrypted uploads enabled" : "Read-only storage access"
               : source.provider === "dropbox" ? "Dropbox access" : source.provider === "onedrive" ? "OneDrive access" : "Google Drive access"}
           </DropdownMenuItem>
           <DropdownMenuCheckboxItem
@@ -197,7 +113,7 @@ export function UserMenu() {
             <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground" />
             Download and preview settings
           </DropdownMenuItem>
-          {identity && (
+          {hasPassphrase && (
             <>
               <DropdownMenuSeparator />
               <DropdownMenuItem
@@ -206,7 +122,7 @@ export function UserMenu() {
                 onClick={() => setIsKeysOpen(true)}
               >
                 <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
-                View age keys
+                Vault key and backups
               </DropdownMenuItem>
             </>
           )}
@@ -225,13 +141,7 @@ export function UserMenu() {
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {identity && (
-        <AgeKeysDialog
-          isOpen={isKeysOpen}
-          onClose={() => setIsKeysOpen(false)}
-          identity={identity}
-        />
-      )}
+      {hasPassphrase && isKeysOpen && <VaultKeyDialog onClose={() => setIsKeysOpen(false)} />}
       <DownloadSettingsDialog
         isOpen={isDownloadSettingsOpen}
         onClose={() => setIsDownloadSettingsOpen(false)}

@@ -14,6 +14,7 @@ export interface SavedS3Settings {
   prefix: string;
   roleArn: string;
   allowUploads: boolean;
+  allowDeletes: boolean;
 }
 
 interface S3SetupPanelProps {
@@ -60,6 +61,7 @@ export function S3SetupPanel({
   const [bucket, setBucket] = useState("");
   const [region, setRegion] = useState("");
   const [prefix, setPrefix] = useState("");
+  const [allowDeletes, setAllowDeletes] = useState(savedSettings?.allowDeletes ?? false);
   const [allowUploads, setAllowUploads] = useState(savedSettings?.allowUploads ?? false);
   const [snippetsOpen, setSnippetsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<SnippetTab>("web");
@@ -111,9 +113,11 @@ export function S3SetupPanel({
       },
       {
         Effect: "Allow",
-        Action: allowUploads
-          ? ["s3:GetObject", "s3:PutObject", "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"]
-          : "s3:GetObject",
+        Action: [
+          "s3:GetObject",
+          ...(allowUploads ? ["s3:PutObject", "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"] : []),
+          ...(allowDeletes ? ["s3:DeleteObject"] : []),
+        ],
         Resource: `${bucketArn}/${prefixPattern || "*"}`,
       },
     ],
@@ -181,7 +185,7 @@ export function S3SetupPanel({
   const permissionsNote = invalidPrefix
     ? "Enter a valid vault prefix to generate the matching resource policy."
     : prefixPattern
-      ? "This policy limits access to the selected prefix. The upload checkbox controls which object actions are included."
+      ? "This policy limits access to the selected prefix. The upload and deletion checkboxes control the object actions."
       : "The vault prefix is empty, so this policy covers the whole bucket.";
 
   const orderedSteps: Array<{
@@ -204,7 +208,11 @@ export function S3SetupPanel({
       id: "permissions",
       title: "2. Permissions",
       copyLabel: activeTab === "web" ? "Copy permissions policy JSON" : "Copy permissions CLI command",
-      note: permissionsNote,
+      note: <>
+        {permissionsNote} {allowDeletes
+          ? "Conditional deletion needs s3:GetObject and s3:DeleteObject. Apply the updated role policy before saving."
+          : "Enable Allow file deletion to include s3:DeleteObject."} Deletion runs on the server and needs no browser DELETE rule.
+      </>,
     },
     {
       id: "cors",
@@ -272,7 +280,7 @@ export function S3SetupPanel({
             {snippetsOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
             <span>{snippetsOpen ? "Hide IAM & CORS examples" : "Show IAM & CORS examples"}</span>
             <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
-              {allowUploads ? "Read + Upload" : "Read-only"}
+              {allowDeletes ? (allowUploads ? "Read + Upload + Delete" : "Read + Delete") : allowUploads ? "Read + Upload" : "Read-only"}
             </span>
           </button>
 
@@ -421,14 +429,20 @@ export function S3SetupPanel({
                 />
                 <span>
                   <span className="block font-medium">Allow encrypted uploads</span>
-                  <span className="mt-1 block text-muted-foreground">Leave this off for read-only access. When enabled, the AWS role must allow s3:PutObject, s3:ListMultipartUploadParts, and s3:AbortMultipartUpload for this bucket prefix.</span>
+                  <span className="mt-1 block text-muted-foreground">When enabled, the AWS role must allow s3:PutObject, s3:ListMultipartUploadParts, and s3:AbortMultipartUpload for this bucket prefix.</span>
                 </span>
               </span>
             </label>
           </>
         )}
+        <label className="flex items-start gap-3 rounded-xl border border-border bg-card p-4 text-sm">
+          <input type="checkbox" name="allowDeletes" checked={allowDeletes} onChange={event => setAllowDeletes(event.target.checked)} />
+          <span>Allow file deletion
+            <span className="mt-1 block text-muted-foreground">Requires s3:DeleteObject for this prefix. Deleted pairs may be unrecoverable.</span>
+          </span>
+        </label>
         <Button type="submit" disabled={!isActive && !principalArn}>
-          {isActive ? "Save upload settings" : "Verify and connect bucket"}
+          {isActive ? "Save permissions" : "Verify and connect bucket"}
         </Button>
       </form>
     </>

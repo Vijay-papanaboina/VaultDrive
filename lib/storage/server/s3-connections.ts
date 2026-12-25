@@ -8,6 +8,7 @@ export interface S3Settings {
   region: string;
   prefix: string;
   allowUploads: boolean;
+  allowDeletes: boolean;
 }
 
 export async function createPendingS3Source(ownerId: string) {
@@ -40,10 +41,10 @@ export async function activateS3Source(ownerId: string, id: string, settings: S3
         AND created_at > now() - interval '1 hour'
       RETURNING id
     )
-    INSERT INTO storage_s3_connections (source_id, role_arn, bucket, region, prefix, allow_uploads)
-    SELECT id, $4, $5, $6, $7, $8 FROM activated`,
+    INSERT INTO storage_s3_connections (source_id, role_arn, bucket, region, prefix, allow_uploads, allow_deletes)
+    SELECT id, $4, $5, $6, $7, $8, $9 FROM activated`,
     [id, ownerId, settings.prefix ? `${settings.bucket}/${settings.prefix.slice(0, -1)}` : settings.bucket,
-      settings.roleArn, settings.bucket, settings.region, settings.prefix, settings.allowUploads],
+      settings.roleArn, settings.bucket, settings.region, settings.prefix, settings.allowUploads, settings.allowDeletes],
   );
   return rowCount === 1;
 }
@@ -51,7 +52,7 @@ export async function activateS3Source(ownerId: string, id: string, settings: S3
 export async function getS3Settings(ownerId: string, sourceId: string): Promise<S3Settings | null> {
   const { rows } = await database.query<S3Settings>(
     `SELECT s3.role_arn AS "roleArn", s3.bucket, s3.region, s3.prefix,
-      COALESCE((to_jsonb(s3)->>'allow_uploads')::boolean, false) AS "allowUploads"
+      COALESCE((to_jsonb(s3)->>'allow_uploads')::boolean, false) AS "allowUploads", s3.allow_deletes AS "allowDeletes"
     FROM storage_s3_connections s3
     JOIN storage_connections source ON source.id = s3.source_id
     WHERE source.id = $1 AND source.owner_id = $2 AND source.provider = 's3' AND source.root_folder_id IS NOT NULL`,
@@ -60,12 +61,12 @@ export async function getS3Settings(ownerId: string, sourceId: string): Promise<
   return rows[0] ?? null;
 }
 
-export async function setS3UploadPermission(ownerId: string, sourceId: string, allowUploads: boolean) {
+export async function setS3Permissions(ownerId: string, sourceId: string, allowUploads: boolean, allowDeletes: boolean) {
   const { rowCount } = await database.query(
-    `UPDATE storage_s3_connections s3 SET allow_uploads = $3
+    `UPDATE storage_s3_connections s3 SET allow_uploads = $3, allow_deletes = $4
      FROM storage_connections source
      WHERE s3.source_id = source.id AND source.id = $1 AND source.owner_id = $2`,
-    [sourceId, ownerId, allowUploads],
+    [sourceId, ownerId, allowUploads, allowDeletes],
   );
   return rowCount === 1;
 }

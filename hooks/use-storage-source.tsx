@@ -1,9 +1,11 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { QueryProvider } from "@/components/query-provider";
 import { useCrypto } from "@/hooks/use-crypto";
+import { useSession } from "@/lib/auth-client";
+import { EncryptedMetaCache } from "@/lib/encrypted-meta-cache";
 import { revokeThumbnailUrls } from "@/lib/meta-decryption";
 import type { ProgressiveMetaFile } from "@/types";
 
@@ -13,14 +15,19 @@ export interface StorageSource {
   provider: string;
   readOnly: boolean;
   canUpload: boolean;
+  canDelete: boolean;
 }
 
-const StorageSourceContext = createContext<StorageSource | null>(null);
+type SourceContext = StorageSource & { encryptedMeta: EncryptedMetaCache };
+const StorageSourceContext = createContext<SourceContext | null>(null);
 
 function SourceQueryCacheCleanup({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
   const { registerSensitiveCleanup } = useCrypto();
-  const clearSourceCache = useCallback(() => queryClient.clear(), [queryClient]);
+  const clearSourceCache = useCallback(() => {
+    queryClient.removeQueries({ queryKey: ["decrypted-folder"] });
+    void queryClient.cancelQueries();
+  }, [queryClient]);
 
   useEffect(() => {
     const unsubscribe = queryClient.getQueryCache().subscribe(({ type, query }) => {
@@ -32,7 +39,7 @@ function SourceQueryCacheCleanup({ children }: { children: React.ReactNode }) {
     const unregister = registerSensitiveCleanup(clearSourceCache);
     return () => {
       unregister();
-      clearSourceCache();
+      queryClient.clear();
       unsubscribe();
     };
   }, [clearSourceCache, queryClient, registerSensitiveCleanup]);
@@ -40,18 +47,17 @@ function SourceQueryCacheCleanup({ children }: { children: React.ReactNode }) {
   return children;
 }
 
-export function StorageSourceProvider({
-  sourceId,
-  label,
-  provider,
-  readOnly,
-  canUpload,
-  children,
-}: StorageSource & { children: React.ReactNode }) {
-  const source = { sourceId, label, provider, readOnly, canUpload };
+export function StorageSourceProvider(props: StorageSource & { children: React.ReactNode }) {
+  const { data: session } = useSession();
+  return <SourceSession key={props.sourceId + ":" + (session?.session.id ?? "")} {...props} />;
+}
+
+function SourceSession({ children, ...source }: StorageSource & { children: React.ReactNode }) {
+  const [encryptedMeta] = useState(() => new EncryptedMetaCache());
+  useEffect(() => () => encryptedMeta.clear(), [encryptedMeta]);
 
   return (
-    <StorageSourceContext.Provider value={source}>
+    <StorageSourceContext.Provider value={{ ...source, encryptedMeta }}>
       <QueryProvider>
         <SourceQueryCacheCleanup>{children}</SourceQueryCacheCleanup>
       </QueryProvider>
@@ -59,7 +65,7 @@ export function StorageSourceProvider({
   );
 }
 
-export function useStorageSource(): StorageSource {
+export function useStorageSource(): SourceContext {
   const source = useContext(StorageSourceContext);
   if (!source) throw new Error("useStorageSource must be used within StorageSourceProvider");
   return source;

@@ -4,13 +4,13 @@ VaultDrive uses the Next.js App Router. Authenticated routes handle folder and m
 
 ## Page Routes
 
-- `/app/layout.tsx`: Root layout that mounts CryptoProvider for the in-memory vault key.
+- `/app/sources/[sourceId]/browse/layout.tsx` mounts a separate CryptoProvider for each connection. Leaving the source clears the unlocked key.
 - `/`: Validates the session against PostgreSQL before redirecting to `/sources`. The sign-in page stays visible for expired or revoked sessions. Google sign-in requests only identity scopes.
 - `/sources`: Lists storage connections and starts Google Drive, OneDrive, or Dropbox authorization or bucket setup.
 - `/sources/[sourceId]/setup`: Lets a signed-in user choose a Google Drive, OneDrive, or Dropbox folder for a new source.
-- `/sources/[sourceId]/setup/azure`: Shows the source-specific Azure federation, role, CORS, and upload settings.
-- `/sources/[sourceId]/setup/gcs`: Shows the broker and per-source service account setup, CORS, and upload settings.
-- `/sources/[sourceId]/setup/s3`: Shows the External ID and configures the bucket, region, prefix, and IAM role. After connecting, use this page to enable or disable uploads.
+- `/sources/[sourceId]/setup/azure`: Shows the source-specific Azure federation, role, CORS, and upload and deletion settings.
+- `/sources/[sourceId]/setup/gcs`: Shows the broker and per-source service account setup, CORS, and upload and deletion settings.
+- `/sources/[sourceId]/setup/s3`: Shows the External ID and configures the bucket, region, prefix, and IAM role. After connecting, use this page to enable or disable uploads and deletion independently.
 - `/drive`: Redirects to Sources. Old folder and search URLs redirect into the sole active Drive source when one exists.
 - `/sources/[sourceId]/browse/[folderId]`: The folder browser page that mounts `FolderView` to fetch, decrypt, and display `.meta` items in a specific directory.
 - `/sources/[sourceId]/browse/[folderId]/search`: Recursive search page that mounts `SearchView` to recursively fetch, decrypt, and display all files under a selected folder and its subdirectories.
@@ -20,18 +20,22 @@ VaultDrive uses the Next.js App Router. Authenticated routes handle folder and m
 Better Auth stores application sessions and identity accounts in PostgreSQL through the `pg` pool. Storage connections and their encrypted refresh grants are stored separately. Google refresh and write credentials remain server-side. For payload reads, the server requests a separate token with exactly the `drive.readonly` scope and returns it only with a validated JSON download session. Browser-facing Better Auth access-token and refresh-token paths are disabled, while server-side auth APIs remain available.
 
 - `/api/auth/[...all]/route.ts`: Better Auth endpoints managing Google OAuth, session cookies, and PostgreSQL connections. HTTP access-token and refresh-token paths are disabled.
+- Browsing and metadata reads use Better Auth’s encrypted one-hour session cookie. The home page, connection setup, vault key operations, writes and credential issuance check PostgreSQL directly. A revoked session can still serve cached reads until the cookie expires or a fresh check clears it.
+- `GET /api/session/verify` rechecks the session for page redirects and forwards Better Auth’s cookie updates. Missing or expired sessions clear the token and cached session cookies and return to sign-in. API callers receive a marked 401 so the browser can return to sign-in without treating provider access errors as account failures.
+- `GET /api/vault?sourceId=<id>` returns the encrypted key record for the signed-in user's active connection. `PUT` at the same URL creates the record or replaces it with the next revision for that vault.
+- `POST /api/vault/backups?sourceId=<id>` syncs both encrypted copies only to that writable source. Add `&verify=1` to recheck previously synced copies.
 - `POST /api/sources/connect/google` begins manual PKCE authorization, and `GET /api/sources/connect/google/callback` consumes the one-time state for the same session.
 - `POST /api/sources/connect/onedrive` starts Microsoft PKCE consent. `GET /api/sources/connect/onedrive/callback` consumes the session-bound state and creates a pending source.
 - `POST /api/sources/connect/dropbox` begins scoped PKCE consent. `GET /api/sources/connect/dropbox/callback` exchanges the code for an encrypted offline grant and creates a pending source.
 - `POST /api/sources/{sourceId}/upload/chunk` validates Dropbox upload ownership, stage, total size and offset before forwarding up to 4 MiB of encrypted data. An empty status request returns the confirmed offset.
-- `POST /api/sources/connect/azure` starts Azure Blob setup. `POST /api/sources/{sourceId}/azure` verifies the managed identity, container and CORS or updates upload settings.
-- `POST /api/sources/connect/gcs` starts Cloud Storage setup. `POST /api/sources/{sourceId}/gcs` verifies the bucket and saves the connection or upload settings.
+- `POST /api/sources/connect/azure` starts Azure Blob setup. `POST /api/sources/{sourceId}/azure` verifies the managed identity, container and CORS or updates upload and deletion settings.
+- `POST /api/sources/connect/gcs` starts Cloud Storage setup. `POST /api/sources/{sourceId}/gcs` verifies the bucket and saves the connection or upload and deletion settings.
 - `POST /api/sources/connect/s3` creates a pending connection, and `POST /api/sources/{sourceId}/s3` verifies its IAM trust and access before activation or before enabling uploads on an existing source.
 - `PATCH /api/sources/{sourceId}/name` saves a unique display name for an active source owned by the signed-in user. The provider label stays separate.
 - `POST /api/sources/{sourceId}/root` activates the source, and `POST /api/sources/{sourceId}/disconnect` removes it from VaultDrive.
 - `/api/sources/{sourceId}/folders/route.ts`: Lists child Drive folders or object prefixes through the active connector.
 - `/api/sources/{sourceId}/meta/route.ts`: Queries the list of `.meta` files inside a given parent folder and hides incomplete metadata uploads.
-- `/api/sources/{sourceId}/meta/[fileId]/route.ts`: `GET` fetches bounded encrypted `.meta` bytes. `PUT` remains a separate bounded proxy operation that accepts an already encrypted `application/octet-stream` body and replaces only that metadata file's content after checking the optional `If-Unmodified-Since` value. Dropbox also requires the listed revision in `X-VaultDrive-Revision` for edits and `expectedRevision` for deletion. `DELETE` moves the verified `.meta` and original pair to Google Drive Trash, the OneDrive recycle bin, or Dropbox deleted files after explicit confirmation; clearing transfer history does not delete Drive files.
+- `/api/sources/{sourceId}/meta/[fileId]/route.ts`: `GET` fetches bounded encrypted `.meta` bytes. `PUT` remains a separate bounded proxy operation that accepts an already encrypted `application/octet-stream` body and replaces only that metadata file's content after checking the optional `If-Unmodified-Since` value. Dropbox also requires the listed revision in `X-VaultDrive-Revision` for edits and `expectedRevision` for deletion. `DELETE` moves the verified `.meta` and original pair to Google Drive Trash, the OneDrive recycle bin, or Dropbox deleted files after explicit confirmation; For S3, Cloud Storage and Azure Blob, deletion requires the source’s explicit deletion permission and the listed metadata revision. Both objects are deleted conditionally. Clearing transfer history does not delete stored files.
 - `/api/sources/{sourceId}/payload/[metaFileId]/route.ts`: Authenticated `POST` resolves the paired payload. Drive returns a validated download URI and short-lived `drive.readonly` token. OneDrive and Dropbox return temporary download URLs with pinned item revisions. S3 returns a presigned GET URL bound to the bucket owner and ETag. Google Cloud Storage returns a signed GET URL bound to the object generation. Azure returns a per-blob user delegation SAS with a pinned ETag. The browser fetches payload bytes directly. Dropbox can retry blocked ranges via authenticated POST with `Range` and `X-VaultDrive-Revision`. `GET` returns 405.
 - `/api/sources/{sourceId}/path/route.ts`: Returns breadcrumbs from the Drive parent tree or the object prefix.
 
@@ -56,14 +60,14 @@ The UI is broken down into specific interactive client components ensuring optim
 
 1. `PassphraseGate`: 
    - A modal interface guarding the connected source browser.
-   - Requires users to enter a passphrase and derives the age identity in memory.
-   - It does not pre-validate the passphrase; errors surface naturally when a file fails to decrypt.
+   - Creates or restores the vault and unlocks its age identity in memory.
+   - Authenticates the encrypted record before opening files.
 
 2. `DriveHeader`: 
    - Global navigation header.
    - Contains the global search trigger, breadcrumb navigation, and user session menu.
-   - Includes a "Re-enter Key" button allowing users to update their memory passphrase seamlessly.
-   - When files are selected, offers original downloads, `files.txt` export, and confirmed bulk Drive Trash.
+   - The Change passphrase button rewraps the identity. The user menu exports the encrypted key and verifies backups.
+   - When files are selected, offers original downloads, `files.txt` export, and confirmed bulk deletion.
 
 3. `DriveFileBrowser`:
    - Shared browser shell used by both the normal folder page and recursive search page.
@@ -86,7 +90,7 @@ The UI is broken down into specific interactive client components ensuring optim
 
 7. `DecryptionErrorDialog`:
    - Shared modal used by both `FolderView` and `SearchView`.
-   - Provides `Cancel`, `Stop`, and `Re-enter` actions when decryption failures suggest a wrong passphrase.
+   - Provides `Cancel`, `Stop`, and `Re-enter` actions when a file is damaged or belongs to another vault.
 
 8. `MetaGrid`:
    - Shared grid surface for both page modes.
@@ -113,7 +117,7 @@ The UI is broken down into specific interactive client components ensuring optim
    - Azure uses the same part and status routes to stage encrypted blocks and resume from confirmed offsets. Complete promotes the payload and sidecar through conditional Azure copy operations.
    - `POST /api/sources/{sourceId}/upload/complete` finalizes legacy Drive uploads or completes the S3 payload and then publishes its metadata. `DELETE /api/sources/{sourceId}/upload/cleanup` aborts unfinished S3 multipart sessions or cleans up known unfinished Drive targets.
    - Upload control calls accept JSON bodies of at most 8 KiB. Encrypted chunks go directly to the connected provider. Original names and plaintext never reach these routes.
-   - Upload session state and sealed age context are held in provider memory only. Reload, reopening the site, or locking the vault ends the ability to resume; clearing upload history leaves stored files in place.
+   - Upload session state, the original file reference and sealed age context are held in provider memory only. Closing the modal keeps the upload running. Transfers can pause and resume an established payload session. Reload, reopening the site, or locking the vault ends the ability to resume; clearing upload history leaves stored files in place.
 
 ## Data Hooks
 

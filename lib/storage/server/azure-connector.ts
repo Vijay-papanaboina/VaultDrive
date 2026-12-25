@@ -1,3 +1,5 @@
+import { deleteObjectPair } from "./delete-object-pair";
+import { backupBytes } from "./vault-backup";
 import { MAX_ENCRYPTED_METADATA_BYTES as MAX_METADATA_BYTES } from "@/lib/metadata-limits";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
@@ -101,6 +103,20 @@ export function azureConnector(sourceId: string, label: string, settings: AzureS
   }
 
   return {
+    async saveVaultKey(name, record, signal) {
+      if (!settings.allowUploads) throw new StorageError("Read-only source.", 403);
+      const blob = access.container.getBlockBlobClient(prefix + name);
+      const existing = await blob.download(0, 2049, { abortSignal: signal }).catch(error => {
+        if (azureError(error).status !== 404) throw error;
+        return null;
+      });
+      if (existing && (!existing.etag || !existing.readableStreamBody)) throw new StorageError("Invalid backup.", 409);
+      const body = await backupBytes(record, existing?.readableStreamBody
+        ? new Response(Readable.toWeb(existing.readableStreamBody as Readable) as ReadableStream<Uint8Array>) : undefined);
+      if (body) await blob.uploadData(body, {
+        abortSignal: signal, conditions: existing ? { ifMatch: existing.etag } : { ifNoneMatch: "*" },
+      });
+    },
     ...azureUploadMethods(sourceId, settings, folderPrefix, (key) => encodePath(key.slice(prefix.length))),
     async listFolders(id, signal) {
       const parent = folderPrefix(id);
@@ -196,6 +212,22 @@ export function azureConnector(sourceId: string, label: string, settings: AzureS
       }
     },
     async updateMetadata() { throw new StorageError("Azure metadata editing is unavailable.", 405); },
-    async trash() { throw new StorageError("Azure Trash is unavailable.", 405); },
+    async trash(id, expected) {
+      if (!settings.allowDeletes) throw new StorageError("Azure deletion is disabled.", 405);
+      const meta = metadataKey(id);
+      const abortSignal = AbortSignal.timeout(30_000);
+      try {
+        return await deleteObjectPair(id, meta, encodePath(meta.slice(prefix.length, -5)), expected,
+          async key => {
+            const blob = await access.container.getBlobClient(key).getProperties({ abortSignal });
+            return { revision: blob.etag, modifiedTime: blob.lastModified?.toISOString() };
+          },
+          async (key, ifMatch) => {
+            await access.container.getBlobClient(key).delete({ abortSignal, conditions: { ifMatch } });
+          });
+      } catch (error) {
+        throw azureError(error);
+      }
+    },
   };
 }

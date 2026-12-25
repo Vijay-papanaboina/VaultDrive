@@ -117,7 +117,7 @@ function MetaDetailContent({
   onSaved?: (meta: DecryptedMeta) => void;
 }) {
   const { getPassphrase, registerSensitiveCleanup } = useCrypto();
-  const { sourceId, readOnly } = useStorageSource();
+  const { sourceId, readOnly, encryptedMeta } = useStorageSource();
   const { deletedMetaFileIds } = useFileDelete();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -304,6 +304,7 @@ function MetaDetailContent({
       };
 
       ensureCurrent();
+      encryptedMeta.set(nextMeta.driveFile, encrypted);
       updateMetadataCaches(queryClient, nextMeta);
       onSaved?.(nextMeta);
       if (thumbnailDirty) generatedPreviewUrlRef.current = null;
