@@ -41,7 +41,7 @@ export default async function BrowseLayout({ children, params }: BrowseLayoutPro
     <StorageSourceProvider
       key={source.id}
       sourceId={source.id}
-      label={source.label}
+      label={source.displayName}
       provider={source.provider}
       readOnly={!["google-drive", "onedrive", "dropbox"].includes(source.provider)}
       canUpload={["google-drive", "onedrive", "dropbox"].includes(source.provider) || Boolean(settings?.allowUploads)}

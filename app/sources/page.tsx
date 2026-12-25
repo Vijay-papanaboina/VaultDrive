@@ -82,7 +82,10 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
                   : setupPath} className="flex min-w-0 flex-1 items-center gap-3 rounded-sm focus-visible:outline focus-visible:outline-ring">
                   <Folder aria-hidden="true" className="size-5 shrink-0 text-violet-400" />
                   <span className="min-w-0">
-                    <span className="block truncate font-medium" title={source.label}>{source.label}</span>
+                    <span className="block truncate font-medium" title={source.displayName}>{source.displayName}</span>
+                    {source.label !== source.displayName && (
+                      <span className="block truncate text-xs text-muted-foreground" title={source.label}>{source.label}</span>
+                    )}
                     <span className="block text-xs text-muted-foreground">
                       {objectStorage
                         ? source.rootFolderId
@@ -94,7 +97,8 @@ export default async function SourcesPage({ searchParams }: { searchParams: Prom
                 </Link>
                 <SourceActions
                   sourceId={source.id}
-                  sourceLabel={source.label}
+                  sourceLabel={source.displayName}
+                  canRename={Boolean(source.rootFolderId)}
                   setupPath={setupPath}
                   showUploadSettings={objectStorage && Boolean(source.rootFolderId)}
                 />

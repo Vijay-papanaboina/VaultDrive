@@ -27,6 +27,7 @@ Better Auth stores application sessions and identity accounts in PostgreSQL thro
 - `POST /api/sources/connect/azure` starts Azure Blob setup. `POST /api/sources/{sourceId}/azure` verifies the managed identity, container and CORS or updates upload settings.
 - `POST /api/sources/connect/gcs` starts Cloud Storage setup. `POST /api/sources/{sourceId}/gcs` verifies the bucket and saves the connection or upload settings.
 - `POST /api/sources/connect/s3` creates a pending connection, and `POST /api/sources/{sourceId}/s3` verifies its IAM trust and access before activation or before enabling uploads on an existing source.
+- `PATCH /api/sources/{sourceId}/name` saves a unique display name for an active source owned by the signed-in user. The provider label stays separate.
 - `POST /api/sources/{sourceId}/root` activates the source, and `POST /api/sources/{sourceId}/disconnect` removes it from VaultDrive.
 - `/api/sources/{sourceId}/folders/route.ts`: Lists child Drive folders or object prefixes through the active connector.
 - `/api/sources/{sourceId}/meta/route.ts`: Queries the list of `.meta` files inside a given parent folder and hides incomplete metadata uploads.

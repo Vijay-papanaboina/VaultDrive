@@ -6,7 +6,7 @@ All sensitive cryptographic operations, including passphrase-derived key creatio
 
 ## Core Features
 
-- **Storage Sources**: Connect a Google Drive, OneDrive, or Dropbox folder, Amazon S3 bucket, Google Cloud Storage bucket, or Azure Blob container from Sources. Bucket uploads are enabled per connection.
+- **Storage Sources**: Connect a Google Drive, OneDrive, or Dropbox folder, Amazon S3 bucket, Google Cloud Storage bucket, or Azure Blob container from Sources. Bucket uploads are enabled per connection. Use **Rename source** in the Sources menu or edit the name in bucket settings. Names are unique per account and leave the storage path intact.
 - **End-to-End Encryption**: Files and their metadata (stored as encrypted `.meta` ZIP archives) are encrypted using `age-encryption`. The passphrase you provide never leaves your browser; it derives an in-memory X25519 identity key.
 - **Passphrase Gating**: A secure modal blocks access until a passphrase is entered. The passphrase derives an in-memory age identity; it is not pre-validated, and incorrect-key errors surface when metadata or payloads are decrypted.
 - **Global, Local, and Recursive Search**:

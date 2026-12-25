@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { SourceNameForm } from "@/components/source-name-form";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
@@ -39,6 +40,11 @@ export default async function AzureSetupPage({ params, searchParams }: {
       <h1 className="text-2xl font-semibold">{settings ? "Azure Blob Storage upload settings" : "Connect Azure Blob Storage"}</h1>
       {message && <p role="alert" className="mt-5 rounded-lg border border-amber-400/25 bg-amber-400/5 p-3 text-sm">{message}</p>}
       {!trust && <p className="mt-5 text-sm text-muted-foreground">{notices["not-configured"]}</p>}
+      {source.rootFolderId && (
+        <div className="mt-6">
+          <SourceNameForm sourceId={source.id} name={source.displayName} />
+        </div>
+      )}
       <AzureSetupPanel
         sourceId={source.id}
         trust={trust}

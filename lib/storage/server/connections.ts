@@ -1,22 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { database } from "@/lib/database";
+import { StorageError } from "./error";
 
 export interface StorageConnection {
   id: string;
   ownerId: string;
   provider: string;
   label: string;
+  displayName: string;
   googleSubject: string | null;
   credential: string | null;
   rootFolderId: string | null;
 }
 
-const connectionFields = `id, owner_id AS "ownerId", provider, label,
+const connectionFields = `id, owner_id AS "ownerId", provider, label, display_name AS "displayName",
   google_subject AS "googleSubject", credential, root_folder_id AS "rootFolderId"`;
 
 export async function listStorageSources(ownerId: string) {
-  const result = await database.query<{ id: string; label: string; provider: string; rootFolderId: string | null }>(
-    `SELECT id, label, provider, root_folder_id AS "rootFolderId" FROM storage_connections
+  const result = await database.query<{ id: string; label: string; displayName: string; provider: string; rootFolderId: string | null }>(
+    `SELECT id, label, display_name AS "displayName", provider, root_folder_id AS "rootFolderId" FROM storage_connections
       WHERE owner_id = $1 AND (root_folder_id IS NOT NULL OR created_at > now() - interval '1 hour')
       ORDER BY created_at`,
     [ownerId],
@@ -124,6 +126,22 @@ export async function activateDriveSource(
     throw error;
   } finally {
     client.release();
+  }
+}
+
+export async function renameStorageSource(ownerId: string, id: string, name: string) {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return false;
+  try {
+    const result = await database.query(
+      "UPDATE storage_connections SET display_name = $3 WHERE owner_id = $1 AND id = $2 AND root_folder_id IS NOT NULL",
+      [ownerId, id, name],
+    );
+    return result.rowCount === 1;
+  } catch (error) {
+    if (error instanceof Error && "constraint" in error && error.constraint === "storage_connections_owner_display_name") {
+      throw new StorageError("You already have a source with this name. Choose another name.", 409);
+    }
+    throw error;
   }
 }
 

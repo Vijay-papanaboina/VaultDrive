@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Cloud, Ellipsis, Plus, Settings2, Unplug } from "lucide-react";
+import { Cloud, Ellipsis, Pencil, Plus, Settings2, Unplug } from "lucide-react";
+import { SourceNameForm } from "@/components/source-name-form";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -128,12 +129,15 @@ export function SourceActions({
   sourceLabel,
   setupPath,
   showUploadSettings,
+  canRename,
 }: {
   sourceId: string;
   sourceLabel: string;
   setupPath: string;
   showUploadSettings: boolean;
+  canRename: boolean;
 }) {
+  const [renameOpen, setRenameOpen] = useState(false);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
 
   return (
@@ -155,6 +159,12 @@ export function SourceActions({
               <DropdownMenuSeparator />
             </>
           )}
+          {canRename && (
+            <DropdownMenuItem onClick={() => setRenameOpen(true)} aria-haspopup="dialog">
+              <Pencil aria-hidden="true" />
+              Rename source
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem
             className="text-destructive focus:text-destructive"
             aria-haspopup="dialog"
@@ -167,6 +177,16 @@ export function SourceActions({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+
+      <Dialog open={renameOpen} onOpenChange={setRenameOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Rename source</DialogTitle>
+            <DialogDescription>Only the name shown in VaultDrive changes.</DialogDescription>
+          </DialogHeader>
+          <SourceNameForm sourceId={sourceId} name={sourceLabel} onSaved={() => setRenameOpen(false)} />
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={disconnectOpen} onOpenChange={setDisconnectOpen}>
         <DialogContent id={`disconnect-source-dialog-${sourceId}`} className="border-white/10 bg-background/95 backdrop-blur-xl">

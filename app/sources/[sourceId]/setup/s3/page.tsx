@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { SourceNameForm } from "@/components/source-name-form";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
@@ -63,6 +64,11 @@ export default async function S3SetupPage({
 
       {notice && <p role="alert" className="mt-5 rounded-lg border border-amber-400/25 bg-amber-400/5 px-4 py-3 text-sm text-amber-100">{notice}</p>}
 
+      {ownedSource.rootFolderId && (
+        <div className="mt-6">
+          <SourceNameForm sourceId={ownedSource.id} name={ownedSource.displayName} />
+        </div>
+      )}
       <S3SetupPanel
         sourceId={ownedSource.id}
         externalId={ownedSource.id}

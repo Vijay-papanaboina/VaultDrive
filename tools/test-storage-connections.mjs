@@ -1681,6 +1681,7 @@ try {
   const sourceId = await authorize();
   assert.equal(exchanges, 1);
   const pending = await getOwnedSource(owner.user.id, sourceId);
+  assert.ok(pending.displayName);
   assert.equal(pending.rootFolderId, null);
   assert.ok(!pending.credential.includes("fixture-storage-refresh-secret"));
   const context = { params: Promise.resolve({ sourceId }) };
@@ -1692,6 +1693,29 @@ try {
   }), { params: Promise.resolve({ sourceId: id }) });
   assert.match((await activateSource(sourceId)).headers.get("location"), new RegExp(sourceId + "/browse/root$"));
 
+  const { PATCH: rename } = await import("../app/api/sources/[sourceId]/name/route.ts");
+  const changeName = (name, actor = owner, sender = origin) => rename(request(scoped + "/name", actor, {
+    method: "PATCH", origin: sender, contentType: "application/json", body: JSON.stringify({ name }),
+  }), context);
+  const original = await getOwnedSource(owner.user.id, sourceId);
+  assert.equal(original.displayName, original.label);
+  assert.equal((await changeName("Private", outsider)).status, 404);
+  assert.equal((await changeName("Private", owner, "https://example.invalid")).status, 403);
+  for (const name of ["  ", "a".repeat(81), "bad\u0000name", "bad\u202ename", 42]) {
+    assert.equal((await changeName(name)).status, 400);
+  }
+  assert.equal((await changeName("  Private vault  ")).status, 200);
+  const renamed = await getOwnedSource(owner.user.id, sourceId);
+  assert.equal(renamed.displayName, "Private vault");
+  assert.equal(renamed.label, original.label);
+  assert.equal(renamed.rootFolderId, original.rootFolderId);
+  assert.equal(renamed.credential, original.credential);
+  const otherId = randomUUID();
+  await database.query("INSERT INTO storage_connections (id, owner_id, provider, label, root_folder_id) VALUES ($1, $2, 's3', 'Other', 'root')", [otherId, owner.user.id]);
+  assert.equal((await rename(request("/api/sources/" + otherId + "/name", owner, {
+    method: "PATCH", contentType: "application/json", body: JSON.stringify({ name: "PRIVATE VAULT" }),
+  }), { params: Promise.resolve({ sourceId: otherId }) })).status, 409);
+  await database.query("DELETE FROM storage_connections WHERE id = $1", [otherId]);
   const before = driveCalls;
   assert.equal((await folders(request(scoped + "/folders", outsider), context)).status, 404);
   assert.equal(driveCalls, before);
@@ -1746,6 +1770,8 @@ try {
   assert.notEqual(reconnectId, sourceId);
   assert.match((await activateSource(reconnectId)).headers.get("location"), new RegExp(sourceId + "/browse/root$"));
   assert.equal(await getOwnedSource(owner.user.id, reconnectId), null);
+  assert.equal((await getOwnedSource(owner.user.id, sourceId)).displayName, "Private vault");
+  console.log("PASS source names, account isolation, validation, duplicate rejection and reconnect");
   assert.equal((await (await openRead()).json()).accessToken, "read-only-token");
 
   const removed = await disconnect(request(scoped + "/disconnect", owner, { method: "POST" }), context);

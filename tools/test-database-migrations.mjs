@@ -35,17 +35,21 @@ try {
   const id = randomUUID();
   await client.query('INSERT INTO "user" (id) VALUES ($1)', [id]);
   await client.query("INSERT INTO storage_connections (id, owner_id, provider, label, google_subject, credential) VALUES ($1, $2, 'google-drive', 'Existing vault', 'subject', 'fixture')", [randomUUID(), id]);
-  assert.equal((await runStorageMigrations(client, migrations)).length, 7);
+  await client.query("INSERT INTO storage_connections (id, owner_id, provider, label, google_subject, credential) VALUES ($1, $2, 'google-drive', 'Existing vault', 'other', 'fixture')", [randomUUID(), id]);
+  assert.equal((await runStorageMigrations(client, migrations)).length, 8);
+  const names = await client.query("SELECT display_name FROM storage_connections ORDER BY display_name");
+  assert.deepEqual(names.rows.map(row => row.display_name), ["Existing vault", "Existing vault (2)"]);
+  await assert.rejects(client.query("UPDATE storage_connections SET display_name = NULL"), { code: "23502" });
   assert.equal((await client.query("SELECT label FROM storage_connections")).rows[0].label, "Existing vault");
   assert.deepEqual(await runStorageMigrations(client, migrations), []);
 
-  const forward = new URL("008_fixture.sql", migrations);
+  const forward = new URL("009_fixture.sql", migrations);
   await writeFile(forward, "CREATE TABLE rollback_probe (id integer); SELECT * FROM nonexistent_fixture;");
   await assert.rejects(runStorageMigrations(client, migrations));
   const { rows } = await client.query("SELECT to_regclass('rollback_probe') AS probe");
   assert.equal(rows[0].probe, null);
   await writeFile(forward, "CREATE TABLE rollback_probe (id integer);");
-  assert.deepEqual(await runStorageMigrations(client, migrations), ["008_fixture.sql"]);
+  assert.deepEqual(await runStorageMigrations(client, migrations), ["009_fixture.sql"]);
 
   await writeFile(forward, "-- changed after application\nCREATE TABLE rollback_probe (id integer);");
   await assert.rejects(runStorageMigrations(client, migrations), /history does not match/);
