@@ -12,7 +12,6 @@ export const AGE_CIPHERTEXT_RECORD_BYTES = AGE_PLAINTEXT_RECORD_BYTES + 16;
 
 const AGE_PAYLOAD_NONCE_BYTES = 16;
 const HEADER_PROBE_BYTES = 64 * 1024;
-const MAX_FILENAME_BYTES = 1024 * 1024;
 const MAX_ENCRYPTED_RANGE_BYTES = 4 * 1024 * 1024;
 const MAX_CACHED_RECORDS = 64;
 const PAYLOAD_INFO = new TextEncoder().encode("payload");
@@ -25,7 +24,6 @@ type EncryptedRange = {
 };
 
 export type RandomAccessAgeReader = {
-  readonly filename: string;
   readonly originalSize: number;
   read(start: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
   close(): void;
@@ -33,6 +31,7 @@ export type RandomAccessAgeReader = {
 
 type OpenReaderOptions = {
   identity: string;
+  expectedSize?: number;
   signal?: AbortSignal;
   requestSignal?: AbortSignal;
   encryptedCache?: EncryptedPreviewCache | null;
@@ -119,7 +118,7 @@ function plaintextSizeFromEncryptedPayload(ciphertextBytes: number): { plaintext
   }
   const completeRecords = Math.floor(ciphertextBytes / AGE_CIPHERTEXT_RECORD_BYTES);
   const finalCiphertextBytes = ciphertextBytes % AGE_CIPHERTEXT_RECORD_BYTES;
-  if (finalCiphertextBytes > 0 && finalCiphertextBytes <= 16) {
+  if (finalCiphertextBytes > 0 && finalCiphertextBytes <= 16 && ciphertextBytes !== 16) {
     throw new Error("Encrypted payload has an invalid final age record.");
   }
   const recordCount = completeRecords + (finalCiphertextBytes ? 1 : 0);
@@ -132,7 +131,6 @@ function plaintextSizeFromEncryptedPayload(ciphertextBytes: number): { plaintext
 
 class AgePayloadReader implements RandomAccessAgeReader {
   private readonly payloadOffset: number;
-  private readonly plaintextSize: number;
   private readonly recordCount: number;
   private readonly payloadKey: Uint8Array;
   private readonly fetchRange: (start: number, end: number, signal?: AbortSignal) => Promise<EncryptedRange>;
@@ -141,12 +139,9 @@ class AgePayloadReader implements RandomAccessAgeReader {
   private readonly pins = new Map<number, number>();
   private closed = false;
 
-  filename: string;
-  originalSize: number;
+  readonly originalSize: number;
 
   constructor(
-    filename: string,
-    originalSize: number,
     payloadOffset: number,
     plaintextSize: number,
     recordCount: number,
@@ -154,10 +149,8 @@ class AgePayloadReader implements RandomAccessAgeReader {
     fetchRange: (start: number, end: number, signal?: AbortSignal) => Promise<EncryptedRange>,
     onClose?: () => void,
   ) {
-    this.filename = filename;
-    this.originalSize = originalSize;
+    this.originalSize = plaintextSize;
     this.payloadOffset = payloadOffset;
-    this.plaintextSize = plaintextSize;
     this.recordCount = recordCount;
     this.payloadKey = payloadKey;
     this.fetchRange = fetchRange;
@@ -172,7 +165,7 @@ class AgePayloadReader implements RandomAccessAgeReader {
   private cipherLength(record: number): number {
     if (record < 0 || record >= this.recordCount) throw new Error("Age record is outside the encrypted payload.");
     const plainLength = record === this.recordCount - 1
-      ? this.plaintextSize - record * AGE_PLAINTEXT_RECORD_BYTES
+      ? this.originalSize - record * AGE_PLAINTEXT_RECORD_BYTES
       : AGE_PLAINTEXT_RECORD_BYTES;
     return plainLength + 16;
   }
@@ -237,7 +230,7 @@ class AgePayloadReader implements RandomAccessAgeReader {
         throw new Error(`Encrypted payload record ${record} failed authentication: ${asError(error, "authentication failed").message}`);
       }
       if (plain.byteLength !== cipherLength - 16) throw new Error("Encrypted payload record has an unexpected plaintext length.");
-      this.remember(record, plain.slice());
+      this.remember(record, plain);
       offset += cipherLength;
     }
   }
@@ -261,33 +254,6 @@ class AgePayloadReader implements RandomAccessAgeReader {
     }
   }
 
-  async readPayloadPrefix(length: number, signal?: AbortSignal): Promise<Uint8Array> {
-    this.assertOpen(signal);
-    assertSafeInteger(length, "Payload prefix length is invalid.");
-    if (length > this.plaintextSize) throw new Error("Payload prefix is outside the encrypted file.");
-    if (length === 0) return new Uint8Array(0);
-    const lastRecord = Math.floor((length - 1) / AGE_PLAINTEXT_RECORD_BYTES);
-    await this.getRecords(0, lastRecord, signal);
-    const prefix = new Uint8Array(length);
-    let outputOffset = 0;
-    for (let record = 0; record <= lastRecord; record++) {
-      const plain = this.cache.get(record);
-      if (!plain) throw new Error("Decrypted payload prefix record is unavailable.");
-      const take = Math.min(plain.byteLength, length - outputOffset);
-      prefix.set(plain.subarray(0, take), outputOffset);
-      outputOffset += take;
-    }
-    return prefix;
-  }
-
-  setPayloadDetails(filename: string, originalSize: number) {
-    if (!filename || !Number.isSafeInteger(originalSize) || originalSize < 0) {
-      throw new Error("Decrypted payload details are invalid.");
-    }
-    this.filename = filename;
-    this.originalSize = originalSize;
-  }
-
   async read(start: number, length: number, signal?: AbortSignal): Promise<Uint8Array> {
     this.assertOpen(signal);
     assertSafeInteger(start, "Preview byte offset is invalid.");
@@ -295,10 +261,12 @@ class AgePayloadReader implements RandomAccessAgeReader {
     if (start > this.originalSize || length > this.originalSize - start) {
       throw new Error("Preview byte range is outside the original file.");
     }
-    if (length === 0) return new Uint8Array(0);
+    if (length === 0) {
+      if (this.originalSize === 0) await this.getRecords(0, 0, signal);
+      return new Uint8Array(0);
+    }
 
-    const prefixLength = this.plaintextSize - this.originalSize;
-    const firstPlainOffset = prefixLength + start;
+    const firstPlainOffset = start;
     const endPlainOffset = firstPlainOffset + length;
     const firstRecord = Math.floor(firstPlainOffset / AGE_PLAINTEXT_RECORD_BYTES);
     const lastRecord = Math.floor((endPlainOffset - 1) / AGE_PLAINTEXT_RECORD_BYTES);
@@ -341,7 +309,7 @@ class AgePayloadReader implements RandomAccessAgeReader {
   }
 }
 
-export async function openRandomAccessAgeReader({ identity, signal, requestSignal, encryptedCache = null, source: payloadSource }: OpenReaderOptions): Promise<RandomAccessAgeReader> {
+export async function openRandomAccessAgeReader({ identity, expectedSize, signal, requestSignal, encryptedCache = null, source: payloadSource }: OpenReaderOptions): Promise<RandomAccessAgeReader> {
   if (signal?.aborted || requestSignal?.aborted) {
     payloadSource.close();
     throw abortError();
@@ -450,23 +418,12 @@ export async function openRandomAccessAgeReader({ identity, signal, requestSigna
     const decrypter = new Decrypter();
     decrypter.addIdentity(identity);
     fileKey = await decrypter.decryptHeader(headerProbe.bytes.subarray(0, headerEnd));
-    const payloadKey = hkdf(sha256, fileKey, nonce, PAYLOAD_INFO, 32);
-    reader = new AgePayloadReader("", 0, payloadOffset, plaintextSize, recordCount, payloadKey, fetchRange, () => payloadSource.close());
-    const filenameHeader = await reader.readPayloadPrefix(4, bootstrapSignal);
-    const filenameLength = new DataView(filenameHeader.buffer, filenameHeader.byteOffset, filenameHeader.byteLength).getUint32(0, false);
-    if (filenameLength === 0 || filenameLength > MAX_FILENAME_BYTES) throw new Error("Decrypted payload has an invalid filename header.");
-    const prefixLength = 4 + filenameLength;
-    if (prefixLength > plaintextSize) throw new Error("Decrypted payload ended inside its filename header.");
-    const prefix = await reader.readPayloadPrefix(prefixLength, bootstrapSignal);
-    let filename: string;
-    try {
-      filename = new TextDecoder("utf-8", { fatal: true }).decode(prefix.subarray(4));
-    } catch {
-      throw new Error("Decrypted payload filename is not valid UTF-8.");
+    if (expectedSize !== undefined && plaintextSize !== expectedSize) {
+      throw new Error("The decrypted file size does not match its metadata.");
     }
-    if (!filename) throw new Error("Decrypted payload filename is empty.");
-
-    reader.setPayloadDetails(filename, plaintextSize - prefixLength);
+    const payloadKey = hkdf(sha256, fileKey, nonce, PAYLOAD_INFO, 32);
+    reader = new AgePayloadReader(payloadOffset, plaintextSize, recordCount, payloadKey, fetchRange, () => payloadSource.close());
+    if (plaintextSize === 0) await reader.read(0, 0, bootstrapSignal);
     opened = true;
     return reader;
   } finally {

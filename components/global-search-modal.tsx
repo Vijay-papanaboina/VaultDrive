@@ -120,7 +120,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
         expectedSize:
           file.details?.extra?.size_bytes !== undefined
             ? Number(file.details.extra.size_bytes)
-            : Number(file.driveFile.size),
+            : undefined,
       });
     } else {
       if (file.decrypted && file.details && !file.decryptError) {

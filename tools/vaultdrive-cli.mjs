@@ -271,25 +271,11 @@ async function processDir(currentDir, inputDir, resolvedOutputDir, recipient, st
 
       if (encryptedBytes.byteLength > MAX_ENCRYPTED_METADATA_BYTES) throw new Error("Encrypted metadata exceeds 25 MiB.");
 
-      // 5. Encrypt single-pass combined stream: [4-byte len] + [filename] + [file contents] -> age -> <ID>
-      const filenameBytes = Buffer.from(origFile, "utf8");
-      const lenBuffer = Buffer.alloc(4);
-      lenBuffer.writeUInt32BE(filenameBytes.length, 0);
-      const headerBuffer = Buffer.concat([lenBuffer, filenameBytes]);
-
       const nodeFileStream = fs.createReadStream(origPath);
-      const combinedNodeStream = Readable.from((async function* () {
-        yield headerBuffer;
-        for await (const chunk of nodeFileStream) {
-          yield chunk;
-        }
-      })());
-
-      const webCombinedStream = Readable.toWeb(combinedNodeStream);
       const payloadEnc = new Encrypter();
       payloadEnc.addRecipient(recipient);
 
-      const encryptedWebStream = await payloadEnc.encrypt(webCombinedStream);
+      const encryptedWebStream = await payloadEnc.encrypt(Readable.toWeb(nodeFileStream));
       const nodeEncryptedReadStream = Readable.fromWeb(encryptedWebStream);
 
       const stagingDir = fs.mkdtempSync(path.join(targetOutputDir, ".vaultdrive-cli-"));

@@ -43,7 +43,6 @@ const {
   METADATA_THUMBNAIL_LIMIT_MESSAGE,
 } = metadataLimits;
 const MIB = 1024 * 1024;
-const TEST_FILE_NAME = "preview-fixture.bin";
 const IDENTITY = await age.generateX25519Identity();
 
 function checkFileTypes() {
@@ -265,18 +264,10 @@ async function testMetadataLimitsAndRoundTrip() {
 }
 
 async function createAgePayload(content) {
-  const filename = new TextEncoder().encode(TEST_FILE_NAME);
-  const plaintext = new Uint8Array(4 + filename.byteLength + content.byteLength);
-  new DataView(plaintext.buffer).setUint32(0, filename.byteLength, false);
-  plaintext.set(filename, 4);
-  plaintext.set(content, 4 + filename.byteLength);
-
   const recipient = await identityToRecipient(IDENTITY);
   const encrypter = new Encrypter();
   encrypter.addRecipient(recipient);
-  const encrypted = await encrypter.encrypt(plaintext);
-  plaintext.fill(0);
-  return encrypted;
+  return encrypter.encrypt(content);
 }
 
 function withMockedDrive(encrypted, onRange) {
@@ -353,7 +344,7 @@ async function testDecryptedBlobAndProgress() {
     assert.equal(blob.type, "application/octet-stream");
     assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), content);
     assert.deepEqual(progress, [[0, content.byteLength], [content.byteLength, content.byteLength]]);
-    assert.ok(drive.calls.length >= 3, "the test should fetch encrypted age records by range");
+    assert.ok(drive.calls.length >= 2, "the test should fetch encrypted age records by range");
   } finally {
     drive.restore();
   }
@@ -372,11 +363,49 @@ async function testOversizedSkipsPayloadRanges() {
       })),
       /exceeds the 1 MiB preview limit/,
     );
-    assert.equal(drive.calls.length, 2, "only the age header probe and filename record should be fetched");
+    assert.equal(drive.calls.length, 1, "only the age header probe should be fetched");
     assert.equal(drive.calls[0].start, 0);
-    assert.ok(drive.calls[1].end < 3 * MIB);
   } finally {
     drive.restore();
+  }
+}
+
+async function testPayloadBoundaries() {
+  const { openRandomAccessAgeReader } = await import("../lib/random-access-age-reader.ts");
+  const { openStorageRead } = await import("../lib/storage-read.ts");
+  const open = () => openRandomAccessAgeReader({
+    identity: IDENTITY,
+    source: openStorageRead("preview-storage", "preview-meta"),
+  });
+  const bytes = Uint8Array.from({ length: 131072 }, (_, i) => i % 251);
+  const drive = withMockedDrive(await createAgePayload(bytes));
+  try {
+    const reader = await open();
+    try {
+      assert.equal(reader.originalSize, bytes.length);
+      assert.deepEqual(await reader.read(65530, 21), bytes.slice(65530, 65551));
+      assert.deepEqual(await reader.read(bytes.length - 1, 1), bytes.slice(-1));
+      await assert.rejects(reader.read(bytes.length, 1), /outside/);
+    } finally {
+      reader.close();
+    }
+    await assert.rejects(downloadMemoryPreview({
+      ...createOptions({ signal: new AbortController().signal, maxBytes: MIB, onProgress: () => {} }),
+      expectedSize: bytes.length - 1,
+    }), /does not match its metadata/);
+  } finally {
+    drive.restore();
+  }
+  const empty = await createAgePayload(new Uint8Array());
+  const emptyDrive = withMockedDrive(empty);
+  try {
+    const reader = await open();
+    assert.equal(reader.originalSize, 0);
+    reader.close();
+    empty[empty.length - 1] ^= 1;
+    await assert.rejects(open(), /failed authentication/);
+  } finally {
+    emptyDrive.restore();
   }
 }
 
@@ -387,7 +416,7 @@ async function testAbortDuringRead() {
   let signalReadStarted;
   const readStarted = new Promise((resolve) => { signalReadStarted = resolve; });
   const drive = withMockedDrive(encrypted, async (request, count) => {
-    if (count < 3) return null;
+    if (count < 2) return null;
     signalReadStarted();
     return new Promise((resolve, reject) => {
       const abort = () => reject(new DOMException("Mock range cancelled", "AbortError"));
@@ -445,6 +474,7 @@ testMetadataCacheReconciliation();
 await testMetadataLimitsAndRoundTrip();
 await testDecryptedBlobAndProgress();
 await testOversizedSkipsPayloadRanges();
+await testPayloadBoundaries();
 await testAbortDuringRead();
 await testCorruptCiphertext();
 console.log("PASS metadata cache reconciliation, metadata limits and round trip, memory preview download, byte progress, size gate, cancellation, age authentication, MIME detection, and settings migration");

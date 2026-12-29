@@ -65,7 +65,7 @@ export function SelectionProvider({ children }: { children: ReactNode }) {
     const lines: string[] = [];
     selectedFiles.forEach((file) => {
       const prefix = file.relativePath ? `${file.relativePath}/` : "";
-      lines.push(`${prefix}${file.id}`);
+      lines.push(`${prefix}${file.id}`, `${prefix}${file.id}.meta`);
     });
     
     const textContent = lines.join("\n") + "\n";

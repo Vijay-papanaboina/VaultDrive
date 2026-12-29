@@ -326,7 +326,7 @@ function MetaDetailContent({
     ?? getPreviewFileType(originalFileName);
   const previewSize = details.extra?.size_bytes !== undefined
     ? Number(details.extra.size_bytes)
-    : previewType?.kind === "video" ? Number(driveFile.size) : undefined;
+    : undefined;
   const showEditor = isEditing && !readOnly;
   return (
     <div className="flex max-h-[95vh] w-full flex-col md:h-[75vh] md:flex-row">
@@ -381,7 +381,7 @@ function MetaDetailContent({
                   expectedSize:
                     details.extra?.size_bytes !== undefined
                       ? Number(details.extra.size_bytes)
-                      : Number(driveFile.size),
+                      : undefined,
                 }}
                 showLabel
                 className="flex-1 justify-center border-emerald-500/25 bg-emerald-600/15 text-emerald-200 hover:border-emerald-400/60 hover:bg-emerald-600/30"

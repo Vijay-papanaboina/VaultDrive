@@ -171,7 +171,7 @@ export function UploadModal({ folderId, open, onOpenChange }: UploadModalProps) 
     setUploadId(null);
     try {
       await startUpload({
-        folderId, file: original, payloadName: chosenName, opaqueId: chosenFileId || undefined,
+        folderId, file: original, opaqueId: chosenFileId || undefined,
         details: {
           name: chosenName,
           ...(description.trim() ? { description: description.trim() } : {}),
@@ -232,7 +232,7 @@ export function UploadModal({ folderId, open, onOpenChange }: UploadModalProps) 
             <span className="min-w-0"><span className="block text-sm font-medium">{original ? original.name : "Choose original file"}</span><span className="block text-xs text-muted-foreground">{original ? `${fileSize(original.size)} · streamed from disk` : "No whole-file memory copy"}</span></span>
           </button>
 
-          <label className="space-y-1.5 text-xs text-muted-foreground"><span>Name</span><Input value={name} readOnly={isUploadActive} onChange={(event) => setName(event.target.value)} placeholder="Shown in VaultDrive and used on download" /><span className="block">This one name is stored in both encrypted file details and the download header.</span></label>
+          <label className="space-y-1.5 text-xs text-muted-foreground"><span>Name</span><Input value={name} readOnly={isUploadActive} onChange={(event) => setName(event.target.value)} placeholder="Shown in VaultDrive and used on download" /><span className="block">Downloads use the name stored in the encrypted file details.</span></label>
           <label className="space-y-1.5 text-xs text-muted-foreground"><span>File ID (optional)</span><Input value={fileId} readOnly={isUploadActive} onChange={(event) => setFileId(event.target.value)} inputMode="numeric" pattern="[0-9]*" placeholder="Leave blank to generate one" /><span className="block">Identifies the encrypted metadata and payload pair. Leave it empty to generate a random ID.</span></label>
           <label className="space-y-1.5 text-xs text-muted-foreground"><span>Description</span><textarea value={description} readOnly={isUploadActive} onChange={(event) => setDescription(event.target.value)} className="min-h-18 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-foreground outline-none focus:border-emerald-400/60" /></label>
           <label className="space-y-1.5 text-xs text-muted-foreground"><span className="flex items-center gap-1"><Calendar className="h-3 w-3" />Date</span><Input value={date} readOnly={isUploadActive} onChange={(event) => setDate(event.target.value)} placeholder="Auto-filled when original file is selected" /></label>

@@ -227,7 +227,7 @@ export function MetaGrid({ files, isLoading, error, relativePath, getRelativePat
         expectedSize:
           file.details?.extra?.size_bytes !== undefined
             ? Number(file.details.extra.size_bytes)
-            : Number(file.driveFile.size),
+            : undefined,
       });
     } else {
       if (file.decrypted && file.details && !file.decryptError) {

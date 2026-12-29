@@ -12,18 +12,23 @@ const identity = await generateX25519Identity();
 const context = await createResumablePayloadContext(identity);
 const bytes = Uint8Array.from({ length: 200000 }, (_, i) => i % 251);
 const file = new File([bytes], "fixture");
-const stream = (offset = 0) => createResumableEncryptedPayloadStream(file, "fixture", context, offset);
+const stream = (offset = 0) => createResumableEncryptedPayloadStream(file, context, offset);
 const collect = async (value) => new Uint8Array(await new Response(value).arrayBuffer());
 
 // The complete stream decrypts with the standard age implementation.
 const full = await collect(stream());
-assert.equal(full.length, encryptedPayloadSize(file, "fixture", context));
+assert.equal(full.length, encryptedPayloadSize(file, context));
 const decrypter = new Decrypter();
 decrypter.addIdentity(identity);
 const plain = await decrypter.decrypt(full);
-assert.equal(new DataView(plain.buffer, plain.byteOffset).getUint32(0), 7);
-assert.equal(new TextDecoder().decode(plain.subarray(4, 11)), "fixture");
-assert.deepEqual(plain.subarray(11), bytes);
+assert.deepEqual(plain, bytes);
+for (const length of [0, 1, 65536, 65537, 131072]) {
+  const sample = new File([bytes.slice(0, length)], "sample");
+  const encrypted = await collect(createResumableEncryptedPayloadStream(sample, context));
+  assert.equal(encrypted.length, encryptedPayloadSize(sample, context));
+  assert.deepEqual(await decrypter.decrypt(encrypted), bytes.slice(0, length));
+  assert.deepEqual(await collect(createResumableEncryptedPayloadStream(sample, context, encrypted.length - 1)), encrypted.slice(-1));
+}
 
 // Resume works within the prefix and records, at a record boundary, and at EOF.
 const prefixSize = context.header.length + 16;
@@ -43,7 +48,7 @@ const tracked = {
     return file.slice(...args);
   },
 };
-const reader = createResumableEncryptedPayloadStream(tracked, "fixture", context).getReader();
+const reader = createResumableEncryptedPayloadStream(tracked, context).getReader();
 await reader.read();
 assert.equal(slices, 0);
 await reader.read();

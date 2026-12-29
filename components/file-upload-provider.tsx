@@ -60,7 +60,6 @@ interface UploadSessionBase {
   id: string;
   sourceId: string;
   folderId: string;
-  filename: string;
   descriptor: PayloadDescriptor;
   metaFileId: string;
   payloadFileId: string;
@@ -94,7 +93,6 @@ type RemoteUploadTarget = { sourceId: string; metaFileId: string; payloadFileId?
 interface NewUpload {
   folderId: string;
   file: File;
-  payloadName: string;
   opaqueId?: string;
   details: MetaDetails;
   thumbnail: File | null;
@@ -365,7 +363,6 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
   const uploadPayload = useCallback(async (
     id: string,
     file: File,
-    payloadName: string,
     context: ResumablePayloadContext,
     state: UploadSession,
     generation: number,
@@ -515,7 +512,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
 
         if (!status.complete) {
           const chunkSize = isBlockUpload(state) ? state.partSize : resumable.chunkSize;
-          const encrypted = createResumableEncryptedPayloadStream(file, payloadName, context, offset);
+          const encrypted = createResumableEncryptedPayloadStream(file, context, offset);
           const encryptedReader = encrypted.getReader();
           reader = encryptedReader;
           readersRef.current.add(encryptedReader);
@@ -676,12 +673,13 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     let createdMetaFileId: string | undefined;
     let createdPayloadFileId: string | undefined;
     let sessionReady = false;
+    let context: ResumablePayloadContext | undefined;
     setUploadItems((previous) => ({
       ...previous,
       [id]: {
         id,
         folderId: input.folderId,
-        filename: input.payloadName,
+        filename: input.details.name,
         stage: "preparing",
         bytesUploaded: 0,
         encryptedSize: 0,
@@ -694,9 +692,9 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       if (!identity) throw new Error("Unlock the vault before uploading.");
       onStarted?.(id);
       ensureCurrent();
-      const context = await createResumablePayloadContext(identity);
+      context = await createResumablePayloadContext(identity);
       ensureCurrent();
-      const encryptedSize = encryptedPayloadSize(input.file, input.payloadName, context);
+      const encryptedSize = encryptedPayloadSize(input.file, context);
       updateItem(id, { stage: "meta", encryptedSize });
       const thumbnailBytes = input.thumbnail ? new Uint8Array(await input.thumbnail.arrayBuffer()) : null;
       ensureCurrent();
@@ -813,7 +811,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
           throw new Error("The storage provider returned an invalid block upload session.");
         }
         state = {
-          id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor,
+          id, sourceId, folderId: input.folderId, descriptor,
           transport: provider, bucketOwner: typeof meta.bucketOwner === "string" ? meta.bucketOwner : undefined, partSize: session.partSize,
           metaFileId: createdMetaFileId, payloadFileId: createdPayloadFileId, encryptedSize, bytesUploaded: 0,
           context: sealedContext, finalizationRequired: true,
@@ -821,7 +819,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       } else {
         if (typeof session.sessionUrl !== "string") throw new Error("Invalid payload upload session.");
         state = {
-          id, sourceId, folderId: input.folderId, filename: input.payloadName, descriptor,
+          id, sourceId, folderId: input.folderId, descriptor,
           transport: provider === "google-drive" ? "drive" : provider,
           sessionUrl: provider === "dropbox" ? dropboxUploadUrl(session.sessionUrl, sourceId, createdMetaFileId, "payload")
             : provider === "onedrive" ? oneDriveUrl(session.sessionUrl, "upload") : remoteTarget.gcsSessionUrl ?? validateDriveUploadSessionUrl(session.sessionUrl),
@@ -835,7 +833,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       filesRef.current.set(id, input.file);
       sessionReady = true;
       updateItem(id, { stage: "encrypting", metaFileId: state.metaFileId, payloadFileId: state.payloadFileId, resumable: true });
-      await uploadPayload(id, input.file, input.payloadName, context, state, generation, setupController.signal);
+      await uploadPayload(id, input.file, context, state, generation, setupController.signal);
     } catch (error) {
       const message = uploadErrorMessage(error);
       if (generation === sensitiveGenerationRef.current) {
@@ -881,6 +879,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       }
       throw new Error(message);
     } finally {
+      context?.fileKey.fill(0);
       if (setupControllersRef.current.get(id) === setupController) {
         setupControllersRef.current.delete(id);
       }
@@ -901,6 +900,7 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
     const generation = sensitiveGenerationRef.current;
     const setupController = new AbortController();
     setupControllersRef.current.set(id, setupController);
+    let context: ResumablePayloadContext | undefined;
     try {
       if (generation !== sensitiveGenerationRef.current || setupController.signal.aborted) {
         throw new DOMException("Upload paused", "AbortError");
@@ -910,13 +910,14 @@ export function FileUploadProvider({ children }: { children: React.ReactNode }) 
       const file = filesRef.current.get(id);
       if (!identity || !state || !file) throw new Error("This upload can no longer be resumed.");
       if (!isSameSource(file, state.descriptor)) throw new Error("Choose the same original file to resume this upload.");
-      const context = await unsealUploadContext(identity, state.context);
+      context = await unsealUploadContext(identity, state.context);
       if (generation !== sensitiveGenerationRef.current || setupController.signal.aborted) {
         throw new DOMException("Upload paused", "AbortError");
       }
       updateItem(id, { stage: "encrypting", error: undefined });
-      await uploadPayload(id, file, state.filename, context, state, generation, setupController.signal);
+      await uploadPayload(id, file, context, state, generation, setupController.signal);
     } finally {
+      context?.fileKey.fill(0);
       if (setupControllersRef.current.get(id) === setupController) {
         setupControllersRef.current.delete(id);
       }

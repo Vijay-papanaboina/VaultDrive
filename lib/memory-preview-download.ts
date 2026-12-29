@@ -11,6 +11,7 @@ export interface MemoryPreviewDownloadOptions {
   metaFileId: string;
   mime: string;
   maxBytes: number;
+  expectedSize?: number;
   requestsPerDownload: number;
   signal: AbortSignal;
   onProgress: (downloaded: number, total: number) => void;
@@ -30,6 +31,7 @@ export async function downloadMemoryPreview({
   metaFileId,
   mime,
   maxBytes,
+  expectedSize,
   requestsPerDownload,
   signal,
   onProgress,
@@ -44,6 +46,7 @@ export async function downloadMemoryPreview({
 
   const reader = await openRandomAccessAgeReader({
     identity,
+    expectedSize,
     signal,
     source: openStorageRead(sourceId, metaFileId, { signal }),
   });

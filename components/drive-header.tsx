@@ -59,7 +59,7 @@ export function DriveHeader() {
       const result = await downloadSelected(
         selectedFiles.map((file) => ({
           metaFileId: file.metaFileId,
-          fallbackName: file.name,
+          fallbackName: file.displayName || file.name,
           expectedSize: file.expectedSize,
         }))
       );

@@ -348,7 +348,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
     const isMp4 = mime === "video/mp4" || mime === "audio/mp4";
     const canTransmuxMp4 = isMp4 && typeof MediaSource !== "undefined";
     const nativePlayable = !!mime && (!memoryKind || memoryKind === "audio") && canUseNativePlayback(mime);
-    const expectedSize = memoryKind && !Number.isSafeInteger(target.expectedSize) ? undefined : target.expectedSize;
+    const expectedSize = Number.isSafeInteger(target.expectedSize) ? target.expectedSize : undefined;
     const initial: MediaPreviewState = { target, stage: "preparing", downloadedBytes: 0, expectedSize, bufferedRanges: [], mediaUrl: null, fallbackDownload: false, memoryKind };
     if (!mime || (memoryKind === "audio" && !nativePlayable) || (!memoryKind && !mseMime && !nativePlayable && !canTransmuxMp4)) {
       setPreview({ ...initial, stage: "failed", fallbackDownload: true, error: `This browser cannot preview ${mime || "this file type"}.` });
@@ -429,6 +429,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
           metaFileId: target.metaFileId,
           mime,
           maxBytes: limitBytes,
+          expectedSize,
           requestsPerDownload: downloadSettings.requestsPerDownload,
           signal: controller.signal,
           onProgress: (downloadedBytes, expectedSize) => {
@@ -467,6 +468,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
         }
         const randomReader = await openRandomAccessAgeReader({
           identity,
+          expectedSize,
           signal: controller.signal,
           encryptedCache: encryptedPreviewCache,
           source: openStorageRead(previewSourceId, target.metaFileId, { signal: controller.signal }),
@@ -887,7 +889,7 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
       const response = await sequentialPayloadSource.fetch(undefined, controller.signal);
       if (!response.body) throw new Error("The direct payload response has no readable body.");
       const decrypted = await decryptPayloadStream(identity, response.body);
-      const reader = decrypted.content.getReader();
+      const reader = decrypted.getReader();
       if (usingNative) playbackModeRef.current = "native";
       reportErrorRef.current = (error) => {
         if (!(error instanceof Error) && error?.code === MediaError.MEDIA_ERR_ABORTED) return;
@@ -918,6 +920,9 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
           if (done) break;
           if (!value?.byteLength) continue;
           const offset = downloadedRef.current;
+          if (expectedSize !== undefined && offset + value.byteLength > expectedSize) {
+            throw new Error("The decrypted file size does not match its metadata.");
+          }
           if (cache) await cache.write(offset, value);
           if (!current(session, controller.signal)) return;
           downloadedRef.current += value.byteLength;
@@ -942,7 +947,11 @@ export function MediaPreviewProvider({ children }: { children: React.ReactNode }
           }
           setPreview((state) => current(session, controller.signal) && state ? { ...state, stage: usingNative ? "buffering" : transmuxer && !transmuxPlayable ? "downloading" : "playing", downloadedBytes: downloadedRef.current } : state);
         }
+        if (expectedSize !== undefined && downloadedRef.current !== expectedSize) {
+          throw new Error("The decrypted file size does not match its metadata.");
+        }
       } finally {
+        void reader.cancel().catch(() => undefined);
         reader.releaseLock();
         if (current(session, controller.signal)) reportErrorRef.current = handleMediaError;
       }

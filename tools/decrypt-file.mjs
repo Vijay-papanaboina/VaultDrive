@@ -77,7 +77,7 @@ Usage:
   node tools/decrypt-file.mjs [options]
 
 Options:
-  --file, -f        Path to a single encrypted file (payload or meta)
+  --file, -f        Path to an encrypted payload or .meta file. Keep the .meta beside the payload to restore its name.
   --dir, -d         Path to a directory containing encrypted files to scan recursively
   --output, -o      (Optional) Directory where mirrored decrypted structure is written.
                     If omitted, decrypts in-place inside 'decrypted/' folders.
@@ -121,38 +121,35 @@ function safeName(name) {
   return name;
 }
 
-async function decryptSinglePassPayload(filePath, outputDir, identity) {
+function payloadDetails(files) {
+  const details = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(files["details.json"]));
+  if (typeof details?.name !== "string") throw new Error("Missing metadata filename.");
+  const size = details.extra?.size_bytes;
+  if (size !== undefined && (!(typeof size === "number" || (typeof size === "string" && size.trim())) ||
+      !Number.isSafeInteger(Number(size)) || Number(size) < 0)) {
+    throw new Error("Invalid metadata file size.");
+  }
+  return { name: safeName(details.name), expectedSize: size === undefined ? undefined : Number(size) };
+}
+
+async function decryptSinglePassPayload(filePath, outputDir, identity, metadata) {
+  const sidecar = filePath + ".meta";
+  if (!metadata && fs.existsSync(sidecar)) metadata = payloadDetails(await readMetaZip(sidecar, identity));
+  const { name, expectedSize } = metadata ?? { name: path.basename(filePath) };
+  const outputPath = path.join(outputDir, safeName(name));
   const dec = new Decrypter();
   dec.addIdentity(identity);
   const input = fs.createReadStream(filePath);
   let temporary;
-  let outputPath;
   try {
     const decrypted = await dec.decrypt(Readable.toWeb(input));
-    await pipeline(Readable.fromWeb(decrypted), async function* (chunks) {
-      let header = Buffer.alloc(0);
-      for await (const chunk of chunks) {
-        if (outputPath) {
-          yield chunk;
-          continue;
-        }
-        header = Buffer.concat([header, chunk]);
-        if (header.length < 4) continue;
-        const nameLength = header.readUInt32BE(0);
-        if (!nameLength || nameLength > 1024 * 1024) throw new Error("Invalid filename header.");
-        if (header.length < 4 + nameLength) continue;
-        const name = new TextDecoder("utf-8", { fatal: true }).decode(header.subarray(4, 4 + nameLength));
-        outputPath = path.join(outputDir, safeName(name));
-        yield header.subarray(4 + nameLength);
-        header = null;
-      }
-      if (!outputPath) throw new Error("Incomplete filename header.");
-    }, async (chunks) => {
-      const candidate = path.join(outputDir, randomUUID() + ".part");
-      const file = await fs.promises.open(candidate, "wx", 0o600);
-      temporary = candidate;
-      await pipeline(chunks, file.createWriteStream());
-    });
+    const candidate = path.join(outputDir, randomUUID() + ".part");
+    const file = await fs.promises.open(candidate, "wx", 0o600);
+    temporary = candidate;
+    await pipeline(Readable.fromWeb(decrypted), file.createWriteStream());
+    if (expectedSize !== undefined && (await fs.promises.stat(temporary)).size !== expectedSize) {
+      throw new Error("The decrypted file size does not match its metadata.");
+    }
     await fs.promises.link(temporary, outputPath);
     return outputPath;
   } finally {
@@ -161,22 +158,19 @@ async function decryptSinglePassPayload(filePath, outputDir, identity) {
   }
 }
 
-async function decryptMetaZip(filePath, outputDir, identity) {
+async function readMetaZip(filePath, identity) {
   if (fs.statSync(filePath).size > MAX_ENCRYPTED_METADATA_BYTES) throw new Error("Metadata file is too large.");
-  const fileName = path.basename(filePath);
-  const metaId = fileName.replace(/\.meta$/i, "");
 
   const dec = new Decrypter();
   dec.addIdentity(identity);
 
   const nodeReadStream = fs.createReadStream(filePath);
-  const webReadStream = Readable.toWeb(nodeReadStream);
-  const decryptedWebStream = await dec.decrypt(webReadStream);
-
   const chunks = [];
-  const nodeDecryptedReadStream = Readable.fromWeb(decryptedWebStream);
-  for await (const chunk of nodeDecryptedReadStream) {
-    chunks.push(chunk);
+  try {
+    const decrypted = await dec.decrypt(Readable.toWeb(nodeReadStream));
+    for await (const chunk of Readable.fromWeb(decrypted)) chunks.push(chunk);
+  } finally {
+    nodeReadStream.destroy();
   }
   const zipBytes = Buffer.concat(chunks);
 
@@ -191,6 +185,14 @@ async function decryptMetaZip(filePath, outputDir, identity) {
     },
   });
 
+  if (!files["details.json"]) throw new Error("Missing details.json.");
+  return files;
+}
+
+async function decryptMetaZip(filePath, outputDir, identity, metadata) {
+  const files = await readMetaZip(filePath, identity);
+  if (metadata) metadata.set(filePath, payloadDetails(files));
+  const metaId = path.basename(filePath).replace(/\.meta$/i, "");
   // Ensure flattened meta folder exists at target output level
   const metaOutputDir = path.join(outputDir, "meta");
   if (!fs.existsSync(metaOutputDir)) {
@@ -259,6 +261,9 @@ async function processDir(currentDir, baseInputDir, resolvedOutputDir, identity,
       fs.mkdirSync(targetOutputDir, { recursive: true });
     }
 
+    const metadata = new Map();
+    const isSidecar = file => /\.meta$/i.test(file.filePath);
+    ageFiles.sort((a, b) => Number(isSidecar(b)) - Number(isSidecar(a)));
     for (const { filePath } of ageFiles) {
       state.totalFiles++;
       const fileName = path.basename(filePath);
@@ -266,9 +271,9 @@ async function processDir(currentDir, baseInputDir, resolvedOutputDir, identity,
       try {
         let resolvedOutputPath = "";
         if (fileName.toLowerCase().endsWith(".meta")) {
-          resolvedOutputPath = await decryptMetaZip(filePath, targetOutputDir, identity);
+          resolvedOutputPath = await decryptMetaZip(filePath, targetOutputDir, identity, metadata);
         } else {
-          resolvedOutputPath = await decryptSinglePassPayload(filePath, targetOutputDir, identity);
+          resolvedOutputPath = await decryptSinglePassPayload(filePath, targetOutputDir, identity, metadata.get(filePath + ".meta"));
         }
         console.log(`  \x1b[32m✓ Decrypted:\x1b[0m ${fileName} -> ${resolvedOutputPath}`);
         state.successCount++;

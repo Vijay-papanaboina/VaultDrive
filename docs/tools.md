@@ -8,7 +8,7 @@ This document explains the browser file-selection/download workflow, integration
 
 Files are stored in Google Drive as opaque, end-to-end encrypted payloads (named with numeric IDs) alongside `.meta` description sidecars. VaultDrive supports both direct browser downloads and an encrypted-file export workflow.
 
-VaultDrive can also create new pairs in the browser. It preserves the CLI payload layout (`[4-byte filename length][filename][file bytes]` inside an age stream), so browser uploads remain decryptable with `decrypt-file.mjs`.
+Browser and CLI uploads encrypt the original file bytes directly with age. The paired encrypted `.meta` archive stores the download name in `details.json`.
 
 To download files, VaultDrive provides a bulk-download helper pipeline:
 
@@ -16,8 +16,8 @@ To download files, VaultDrive provides a bulk-download helper pipeline:
 1. **Select Files**: Click the **Select Files** button in the [DriveHeader](../components/drive-header.tsx) to activate selection checkboxes.
 2. **Select Target Files**: Click on individual file cards or use global search to select files across multiple visited folders.
 3. **Choose a download mode** from the header:
-   - **Download Original Files** fetches each paired payload, stream-decrypts it in the browser, and saves the plaintext using the filename embedded in the payload. Chromium browsers with File System Access support write chunks directly to disk; other browsers use a Blob fallback. Individual and selected-file downloads share a FIFO queue, defaulting to three active files and four ordered range requests per file.
-   - **Download File List** downloads a local `files.txt` containing a line-separated list of relative folder paths and numeric payload filenames.
+   - **Download Original Files** fetches each paired payload, stream-decrypts it in the browser, and saves the plaintext using the name in the decrypted metadata. Chromium browsers with File System Access support write chunks directly to disk; other browsers use a Blob fallback. Individual and selected-file downloads share a FIFO queue, defaulting to three active files and four ordered range requests per file.
+   - **Download File List** downloads a local `files.txt` containing a line-separated list of relative paths for each numeric payload and its paired `.meta` file.
 4. **Fetch Using Rclone** (for the file-list mode): An interactive dialog displays the rclone commands to copy the encrypted files to your machine using the downloaded `files.txt`:
    ```bash
    rclone copy "mygdrive:" ./encrypted-files --files-from files.txt
@@ -73,9 +73,9 @@ node tools/vaultdrive-cli.mjs -k ./export.dat -i /path/to/my-photos -s 100 -o /p
 
 ### B. VaultDrive Decryption Utility
 * **File Path**: [tools/decrypt-file.mjs](../tools/decrypt-file.mjs)
-* **Purpose**: Decrypts downloaded age-encrypted payloads and `.meta` packages locally using a passphrase, restoring the original filenames and directory hierarchy.
+* **Purpose**: Decrypts downloaded age-encrypted payloads and `.meta` packages locally using a passphrase, restoring filenames from metadata and preserving the directory hierarchy.
 
-Payload files produced by the packager decrypt to a four-byte big-endian filename length, a UTF-8 filename, and the original file bytes. The browser download path uses the same format and the same unlocked age identity, but consumes the payload as a stream and writes chunks to the selected destination instead of first creating a complete decrypted output file.
+Keep `123.meta` next to `123` to restore the name from `details.json`. If the sidecar is missing, the CLI uses the payload filename. When metadata provides `size_bytes`, the CLI checks the decrypted size before publishing the file. Older prefixed payloads need separate conversion before use with this format.
 
 #### Options
 * `--vault-key`, `-k`: (Required) Encrypted key file for the vault.

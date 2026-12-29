@@ -31,16 +31,6 @@ function concat(...parts: Uint8Array[]): Uint8Array {
   return result;
 }
 
-function payloadHeader(filename: string): Uint8Array {
-  const encoded = new TextEncoder().encode(filename);
-  if (!encoded.byteLength || encoded.byteLength > 1024 * 1024) {
-    throw new Error("Original filename is invalid or too long.");
-  }
-  const length = new Uint8Array(4);
-  new DataView(length.buffer).setUint32(0, encoded.byteLength, false);
-  return concat(length, encoded);
-}
-
 function ciphertextPayloadSize(plaintextSize: number): number {
   return plaintextSize + 16 * Math.max(1, Math.ceil(plaintextSize / AGE_PLAIN_CHUNK));
 }
@@ -100,28 +90,24 @@ export async function createResumablePayloadContext(
   const decrypter = new Decrypter();
   decrypter.addIdentity(identity);
   const fileKey = await decrypter.decryptHeader(header);
-  return { header: header.slice(), nonce: nonce.slice(), fileKey: fileKey.slice() };
+  return { header: header.slice(), nonce: nonce.slice(), fileKey };
 }
 
-export function encryptedPayloadSize(file: File, filename: string, context: ResumablePayloadContext): number {
-  return context.header.byteLength + context.nonce.byteLength + ciphertextPayloadSize(
-    payloadHeader(filename).byteLength + file.size
-  );
+export function encryptedPayloadSize(file: File, context: ResumablePayloadContext): number {
+  return context.header.byteLength + context.nonce.byteLength + ciphertextPayloadSize(file.size);
 }
 
 /**
- * Rebuild a CLI-compatible age stream from any ciphertext byte offset. It only
+ * Rebuild a standard age stream from any ciphertext byte offset. It only
  * reads the selected File from the needed 64 KiB age record onward.
  */
 export function createResumableEncryptedPayloadStream(
   file: File,
-  filename: string,
   context: ResumablePayloadContext,
   startCipherOffset = 0
 ): ReadableStream<Uint8Array> {
-  const header = payloadHeader(filename);
   const prefix = concat(context.header, context.nonce);
-  const plaintextSize = header.byteLength + file.size;
+  const plaintextSize = file.size;
   const totalSize = prefix.byteLength + ciphertextPayloadSize(plaintextSize);
   if (!Number.isSafeInteger(startCipherOffset) || startCipherOffset < 0 || startCipherOffset > totalSize) {
     throw new Error("Upload resume offset is outside the encrypted payload.");
@@ -138,6 +124,10 @@ export function createResumableEncryptedPayloadStream(
   let skip = recordCipherOffset;
   let prefixPending = startCipherOffset < prefix.byteLength;
   let cancelled = false;
+  const clear = () => {
+    cancelled = true;
+    key.fill(0);
+  };
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -146,25 +136,31 @@ export function createResumableEncryptedPayloadStream(
         controller.enqueue(prefix.subarray(startCipherOffset));
         return;
       }
-      if (startCipherOffset === totalSize || position === plaintextSize) {
+      if (startCipherOffset === totalSize || (position === plaintextSize && (plaintextSize > 0 || currentRecord > 0))) {
+        clear();
         controller.close();
         return;
       }
       const end = Math.min(position + AGE_PLAIN_CHUNK, plaintextSize);
-      const headerPart = position < header.byteLength ? header.subarray(position, Math.min(end, header.byteLength)) : new Uint8Array(0);
-      const fileStart = Math.max(0, position - header.byteLength);
-      const fileEnd = Math.max(0, end - header.byteLength);
-      const filePart = fileEnd > fileStart ? new Uint8Array(await file.slice(fileStart, fileEnd).arrayBuffer()) : new Uint8Array(0);
-      if (cancelled) return;
-      const plain = concat(headerPart, filePart);
-      if (plain.byteLength !== end - position) throw new Error("Selected file changed while uploading.");
-      const encrypted = chacha20poly1305(key, nonceForRecord(currentRecord, end === plaintextSize)).encrypt(plain);
+      let plain: Uint8Array | undefined;
+      let encrypted: Uint8Array;
+      try {
+        plain = new Uint8Array(await file.slice(position, end).arrayBuffer());
+        if (cancelled) return;
+        if (plain.byteLength !== end - position) throw new Error("Selected file changed while uploading.");
+        encrypted = chacha20poly1305(key, nonceForRecord(currentRecord, end === plaintextSize)).encrypt(plain);
+      } catch (error) {
+        clear();
+        throw error;
+      } finally {
+        plain?.fill(0);
+      }
       position = end;
       currentRecord++;
       controller.enqueue(encrypted.subarray(skip));
       skip = 0;
     },
-    cancel() { cancelled = true; },
+    cancel: clear,
   }, { highWaterMark: 0 });
 }
 

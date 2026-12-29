@@ -62,14 +62,12 @@ export const MetaCard = memo(
     } = meta;
 
     const isClickable = isSelectionMode || (decrypted && !decryptError);
-    // `originalFileName` is the opaque Drive sidecar stem until the payload is
-    // downloaded. The decrypted card name is the useful fallback for CLI files
-    // that predate the browser's mime_type field.
+    // The sidecar stem is an opaque ID. Use the decrypted name for file type detection.
     const previewType = getPreviewFileType(details?.name || originalFileName, details?.extra?.mime_type)
       ?? getPreviewFileType(originalFileName);
     const previewSize = details?.extra?.size_bytes !== undefined
       ? Number(details.extra.size_bytes)
-      : previewType?.kind === "video" ? Number(driveFile.size) : undefined;
+      : undefined;
 
     return (
       <Card
@@ -277,7 +275,7 @@ export const MetaCard = memo(
                     expectedSize:
                       details?.extra?.size_bytes !== undefined
                         ? Number(details.extra.size_bytes)
-                        : Number(driveFile.size),
+                        : undefined,
                   }}
                   className=""
                 />

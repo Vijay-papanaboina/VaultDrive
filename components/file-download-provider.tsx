@@ -511,6 +511,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
           if (!job.identity) throw new Error("Download identity is unavailable. Retry the download.");
           const reader = await openRandomAccessAgeReader({
             identity: job.identity,
+            expectedSize: job.target.expectedSize,
             signal: job.lifetime.signal,
             requestSignal: run.signal,
             source: openStorageRead(job.target.sourceId, job.target.metaFileId, { signal: job.lifetime.signal }),
@@ -521,7 +522,6 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
           }
           job.reader = reader;
           job.identity = null;
-          job.filename = safeFilename(reader.filename || job.target.fallbackName || "download");
           phase.current = "between";
           ensureRun();
           setJobItem(job, "streaming");
@@ -530,7 +530,7 @@ export function FileDownloadProvider({ children }: { children: React.ReactNode }
         ensureRun();
         const reader = job.reader;
         if (!reader) throw new Error("The decrypted file reader is unavailable.");
-        job.filename = safeFilename(reader.filename || job.filename || job.target.fallbackName || "download");
+        job.filename = safeFilename(job.filename || job.target.fallbackName || job.target.metaFileId);
         if (job.destination?.sharedDirectory) {
           let names = directoryNamesRef.current.get(job.destination);
           if (!names) {

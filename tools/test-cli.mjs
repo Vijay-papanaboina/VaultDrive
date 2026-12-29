@@ -275,23 +275,11 @@ async function verifyLevel(outputLevelDir, refLevelDir, testCases, identity) {
       }
 
       let decryptedPayload;
-      let decryptedName = "";
       try {
         const rawBuffer = new Uint8Array(fs.readFileSync(payloadPath));
         const dec = new Decrypter();
         dec.addIdentity(identity);
-        const unencryptedBytes = await dec.decrypt(rawBuffer);
-
-        const nameLen = Buffer.from(unencryptedBytes.buffer, unencryptedBytes.byteOffset, 4).readUInt32BE(0);
-        decryptedName = Buffer.from(unencryptedBytes.buffer, unencryptedBytes.byteOffset + 4, nameLen).toString("utf8");
-
-        if (decryptedName !== originalName) {
-          throw new Error(`Filename mismatch! Decrypted: "${decryptedName}", Expected: "${originalName}"`);
-        }
-
-        decryptedPayload = unencryptedBytes.subarray(4 + nameLen);
-        
-        report.payload = { status: "passed", details: `Decrypted name "${decryptedName}" and payload successfully using the vault identity` };
+        decryptedPayload = await dec.decrypt(rawBuffer);
       } catch (payErr) {
         report.payload = { status: "failed", details: `Payload verification failed: ${payErr.message}` };
         throw payErr;
@@ -306,7 +294,7 @@ async function verifyLevel(outputLevelDir, refLevelDir, testCases, identity) {
       report.payload = { status: "passed", details: `Payload bytes match the original file "${originalName}" perfectly` };
 
       // Write decrypted payload file to disk for inspection
-      const decryptedFilePath = path.join(DECRYPTED_DIR, decryptedName);
+      const decryptedFilePath = path.join(DECRYPTED_DIR, originalName);
       fs.mkdirSync(path.dirname(decryptedFilePath), { recursive: true });
       fs.writeFileSync(decryptedFilePath, decryptedPayload);
 
@@ -443,12 +431,16 @@ async function run() {
     const encrypt = new Encrypter();
     encrypt.addRecipient(record.vaultId);
     const name = Buffer.from("../escape.txt");
-    const header = Buffer.alloc(4);
-    header.writeUInt32BE(name.length);
-    const unsafe = await encrypt.encrypt(Buffer.concat([header, name]));
+    const unsafe = await encrypt.encrypt(name);
+    const unsafeMetadata = await encrypt.encrypt(fflate.zipSync({ "details.json": Buffer.from(JSON.stringify({ name: "../escape.txt" })) }));
+    fs.writeFileSync(path.join(testRoot, "unsafe.meta"), unsafeMetadata);
     const archive = await encrypt.encrypt(fflate.zipSync({ "../../escape.txt": name }));
+    const wrongSize = await encrypt.encrypt(fflate.zipSync({
+      "details.json": Buffer.from(JSON.stringify({ name: "wrong-size.txt", extra: { size_bytes: 0 } })),
+    }));
+    fs.writeFileSync(path.join(testRoot, "mismatch.meta"), wrongSize);
     const valid = fs.readFileSync(path.join(MIRROR_OUTPUT_DIR, path.parse(meta).name));
-    for (const [file, bytes] of [["unsafe", unsafe], ["unsafe.meta", archive], ["truncated", valid.subarray(0, -1)]]) {
+    for (const [file, bytes] of [["unsafe", unsafe], ["mismatch", unsafe], ["bad-archive.meta", archive], ["truncated", valid.subarray(0, -1)]]) {
       const input = path.join(testRoot, file);
       fs.writeFileSync(input, bytes);
       const result = spawnSync(process.execPath, [
@@ -456,10 +448,18 @@ async function run() {
       ], { input: PASSPHRASE + "\n", encoding: "utf8" });
       assert.equal(result.status, 1);
       assert.ok(!fs.existsSync(path.join(testRoot, "escape.txt")));
+      assert.ok(!fs.existsSync(path.join(output, "wrong-size.txt")));
       assert.ok(!fs.readdirSync(output).some(name => name.endsWith(".part")));
     }
     assert.equal(fs.readFileSync(path.join(output, "file1.mp4"), "utf8"), TEST_LEVELS["."][0].content);
     assert.equal(fs.readFileSync(path.join(output, "file4.mkv"), "utf8"), TEST_LEVELS["."][1].content);
+    const standalone = path.join(testRoot, "standalone");
+    fs.writeFileSync(standalone, valid);
+    const restored = spawnSync(process.execPath, [
+      "tools/decrypt-file.mjs", "-k", KEY_PATH, "-f", standalone, "-o", output,
+    ], { input: PASSPHRASE + "\n", encoding: "utf8" });
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(fs.readFileSync(path.join(output, "standalone")), fs.readFileSync(path.join(output, "file1.mp4")));
     await verifyCollisionProtection();
     await verifyInputSafety();
     const existing = fs.readFileSync(path.join(output, "file1.mp4"));
