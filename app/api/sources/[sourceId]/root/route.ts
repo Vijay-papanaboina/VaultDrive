@@ -7,12 +7,10 @@ import { rebindOneDrive } from "@/lib/storage/server/onedrive-credentials";
 import { StorageError } from "@/lib/storage/server/error";
 import { getDriveAccessToken, rebindDriveCredential } from "@/lib/storage/server/google-credentials";
 import { getDriveFolder, scopedDriveFolderPath } from "@/lib/storage/server/google-drive-connector";
-import { appOrigin, assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, appOrigin, withStorageSession } from "@/lib/storage/server/request";
 
 export async function POST(request: Request, { params }: { params: Promise<{ sourceId: string }> }) {
-  try {
-    assertSameOrigin(request);
-    const { user } = await requireStorageSession(request.headers);
+  return withStorageSession(request, async ({ user }) => {
     const { sourceId } = await params;
     const source = await getOwnedSource(user.id, sourceId);
     if (!source || source.rootFolderId || !["google-drive", "onedrive", "dropbox"].includes(source.provider)) {
@@ -38,7 +36,5 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
       status: 303,
       headers: { ...NO_STORE, Location: new URL(`/sources/${activeId}/browse/root`, appOrigin()).href },
     });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

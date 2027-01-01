@@ -14,33 +14,38 @@ export function appOrigin() {
   return new URL(base).origin;
 }
 
-export function assertSameOrigin(request: Request) {
+function assertSameOrigin(request: Request) {
   const origin = request.headers.get("origin");
   if (origin !== appOrigin() || request.headers.get("sec-fetch-site") === "cross-site") {
     throw new StorageError("Request origin is not allowed.", 403);
   }
 }
 
-export class SessionExpired extends StorageError {
-  readonly cookies: string[];
-  readonly navigation: boolean;
+type StorageSession = NonNullable<Awaited<ReturnType<typeof checkSession>>["session"]>;
 
-  constructor(cookies: string[], navigation: boolean) {
-    super("Sign in to VaultDrive.", 401);
-    this.cookies = cookies;
-    this.navigation = navigation;
+export async function withStorageSession(
+  request: Request,
+  handle: (session: StorageSession) => Promise<Response>,
+  options: { cached?: boolean; onError?: (error: unknown) => Response } = {},
+) {
+  let cookies: string[] = [];
+  try {
+    if (request.method !== "GET") assertSameOrigin(request);
+    const result = await checkSession(request.headers, !options.cached);
+    cookies = result.cookies;
+    if (!result.session) {
+      const response = request.headers.get("sec-fetch-mode") === "navigate"
+        ? new Response(null, { status: 303, headers: { ...NO_STORE, Location: "/" } })
+        : new Response("Sign in to VaultDrive.", {
+          status: 401, headers: { ...NO_STORE, "X-VaultDrive-Session": "expired" },
+        });
+      return attachSessionCookies(response, cookies);
+    }
+    return attachSessionCookies(await handle(result.session), cookies);
+  } catch (error) {
+    const response = options.onError ? options.onError(error) : storageErrorResponse(error);
+    return attachSessionCookies(response, cookies);
   }
-}
-
-export async function requireStorageSession(headers: Headers, fresh = true) {
-  const { session, cookies } = await checkSession(headers, fresh);
-  if (!session) throw new SessionExpired(cookies, headers.get("sec-fetch-mode") === "navigate");
-  return session;
-}
-
-export async function storageConnector(request: Request, sourceId: string): Promise<StorageConnector> {
-  const { user } = await requireStorageSession(request.headers, request.method !== "GET");
-  return storageConnectorForOwner(user.id, sourceId);
 }
 
 export async function storageConnectorForOwner(ownerId: string, sourceId: string): Promise<StorageConnector> {
@@ -82,12 +87,6 @@ export async function storageConnectorForOwner(ownerId: string, sourceId: string
 }
 
 export function storageErrorResponse(error: unknown) {
-  if (error instanceof SessionExpired) {
-    const response = error.navigation
-      ? new Response(null, { status: 303, headers: { ...NO_STORE, Location: "/" } })
-      : new Response(error.message, { status: 401, headers: { ...NO_STORE, "X-VaultDrive-Session": "expired" } });
-    return attachSessionCookies(response, error.cookies);
-  }
   if (error instanceof StorageError) return new Response(error.message, { status: error.status, headers: NO_STORE });
   const inputStatus = error instanceof RequestBodyTooLargeError ? 413
     : error instanceof DriveApiError ? error.status : 500;

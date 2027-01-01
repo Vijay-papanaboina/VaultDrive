@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -1695,7 +1696,7 @@ try {
   assert.equal(signInUrl.searchParams.get("include_granted_scopes"), "false");
 
   const { GET: verifySession } = await import("../app/api/session/verify/route.ts");
-  const { requireStorageSession } = await import("../lib/storage/server/request.ts");
+  const { checkSession } = await import("../lib/server-session.ts");
   for (const expired of [false, true]) {
     const actor = await newSession();
     const signedHeaders = new Headers({ Cookie: actor.cookie });
@@ -1710,7 +1711,7 @@ try {
     }
     actor.cookie += "; " + sessionData.split(";", 1)[0];
     signedHeaders.set("Cookie", actor.cookie);
-    assert.equal((await requireStorageSession(signedHeaders, false)).user.id, actor.user.id);
+    assert.equal((await checkSession(signedHeaders, false)).session.user.id, actor.user.id);
     const rejected = await start(request("/api/sources/connect/google", actor, { method: "POST" }));
     assert.equal(rejected.status, 401);
     assert.equal(rejected.headers.get("x-vaultdrive-session"), "expired");
@@ -1735,7 +1736,9 @@ try {
   const outsider = await newSession();
   assert.deepEqual(await listStorageSources(owner.user.id), []);
   const connect = (actor, origin) => start(request("/api/sources/connect/google", actor, { method: "POST", origin }));
-  const cancelled = new URL((await connect(owner)).headers.get("location")).searchParams.get("state");
+  const started = await connect(owner);
+  assert.ok(started.headers.getSetCookie().some(cookie => cookie.includes("session_data=")));
+  const cancelled = new URL(started.headers.get("location")).searchParams.get("state");
   assert.match((await callback(request(`/api/sources/connect/google/callback?state=${cancelled}&error=access_denied`, owner)))
     .headers.get("location"), /notice=cancelled/);
   assert.deepEqual(await listStorageSources(owner.user.id), []);
@@ -1803,10 +1806,37 @@ try {
   assert.equal((await folders(request(scoped + "/folders", outsider), context)).status, 404);
   assert.equal(driveCalls, before);
   const listing = await folders(request(scoped + "/folders", owner), context);
+  const renewed = listing.headers.getSetCookie().find(cookie => cookie.includes("session_data="));
+  assert.match(renewed, /Max-Age=3600/i);
+  assert.match(renewed, /HttpOnly/i);
+  const cachedOwner = { ...owner, cookie: owner.cookie + "; " + renewed.split(";", 1)[0] };
+  const cachedRead = await folders(request(scoped + "/folders", cachedOwner), context);
+  assert.equal(cachedRead.status, 200);
+  assert.deepEqual(cachedRead.headers.getSetCookie(), []);
+  // Simulate a browser sending an expired JWE while the database session remains valid.
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + 3_700_000 });
+  try {
+    const responses = await Promise.all(Array.from({ length: 20 }, () =>
+      folders(request(scoped + "/folders", cachedOwner), context)));
+    for (const response of responses) {
+      assert.equal(response.status, 200);
+      const replacement = response.headers.getSetCookie().find(cookie =>
+        cookie.includes("session_data=") && /Max-Age=3600/i.test(cookie));
+      assert.ok(replacement);
+      assert.notEqual(replacement, renewed);
+    }
+  } finally {
+    mock.timers.reset();
+  }
+  const fresh = await verifySession(request("/api/session/verify", owner));
+  assert.equal(fresh.status, 303);
+  assert.equal(fresh.headers.get("location"), "/sources");
+  assert.ok(fresh.headers.getSetCookie().some(cookie => cookie.includes("session_data=") && /Max-Age=3600/i.test(cookie)));
   assert.equal(listing.status, 200);
   assert.deepEqual((await listing.json()).folders.map(({ id }) => id), ["vaultChild"]);
   const outside = await folders(request(scoped + "/folders?parentId=outside", owner), context);
   assert.equal(outside.status, 404);
+  assert.ok(outside.headers.getSetCookie().some(cookie => cookie.includes("session_data=")));
   const crumbs = await path(request(scoped + "/path?folderId=vaultChild", owner), context);
   assert.deepEqual((await crumbs.json()).path.map(({ id }) => id), ["vaultRoot", "vaultChild"]);
   const meta = await metadata(request(scoped + "/meta/meta", owner), { params: Promise.resolve({ sourceId, fileId: "meta" }) });

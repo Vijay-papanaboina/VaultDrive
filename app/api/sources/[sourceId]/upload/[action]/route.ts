@@ -3,7 +3,7 @@ import { readBoundedRequestBody } from "@/lib/bounded-request-body";
 import { MAX_ENCRYPTED_METADATA_BYTES } from "@/lib/metadata-limits";
 import { readStorageJson } from "@/lib/storage/server/body";
 import { StorageError } from "@/lib/storage/server/error";
-import { appOrigin, assertSameOrigin, NO_STORE, storageConnector, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, appOrigin, storageConnectorForOwner, withStorageSession } from "@/lib/storage/server/request";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -33,10 +33,9 @@ function uploadSize(value: unknown, limit = Number.MAX_SAFE_INTEGER): number {
 }
 
 export async function POST(request: Request, { params }: Context) {
-  try {
-    assertSameOrigin(request);
+  return withStorageSession(request, async ({ user }) => {
     const { sourceId, action } = await params;
-    const connector = await storageConnector(request, sourceId);
+    const connector = await storageConnectorForOwner(user.id, sourceId);
     if (action === "chunk" && connector.uploadChunk) {
       const query = new URL(request.url).searchParams;
       const id = uploadId(query.get("id"));
@@ -87,21 +86,16 @@ export async function POST(request: Request, { params }: Context) {
       return Response.json(await connector.uploadStatus(uploadId(data.metaFileId)), { headers: NO_STORE });
     }
     throw new StorageError("Unknown upload action.", 404);
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }
 
 export async function DELETE(request: Request, { params }: Context) {
-  try {
-    assertSameOrigin(request);
+  return withStorageSession(request, async ({ user }) => {
     const { sourceId, action } = await params;
     if (action !== "cleanup") throw new StorageError("Unknown upload action.", 404);
-    const connector = await storageConnector(request, sourceId);
+    const connector = await storageConnectorForOwner(user.id, sourceId);
     const data = await readStorageJson(request, 8192);
     await connector.abortUpload(uploadId(data.metaFileId), data.payloadFileId === undefined ? undefined : uploadId(data.payloadFileId));
     return new Response(null, { status: 204, headers: NO_STORE });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

@@ -1,11 +1,9 @@
 import { getOwnedSource, removeStorageSource } from "@/lib/storage/server/connections";
 import { forgetDriveToken } from "@/lib/storage/server/google-credentials";
-import { appOrigin, assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, appOrigin, withStorageSession } from "@/lib/storage/server/request";
 
 export async function POST(request: Request, { params }: { params: Promise<{ sourceId: string }> }) {
-  try {
-    assertSameOrigin(request);
-    const { user } = await requireStorageSession(request.headers);
+  return withStorageSession(request, async ({ user }) => {
     const { sourceId } = await params;
     const source = await getOwnedSource(user.id, sourceId);
     if (source) {
@@ -33,7 +31,5 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
       status: 303,
       headers: { ...NO_STORE, Location: new URL("/sources", appOrigin()).href },
     });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

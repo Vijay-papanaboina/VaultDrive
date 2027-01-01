@@ -3,15 +3,13 @@ import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { parseVaultRecord } from "@/lib/vault-record";
 import { listStorageSources } from "@/lib/storage/server/connections";
-import { assertSameOrigin, NO_STORE, requireStorageSession, storageConnectorForOwner, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, storageConnectorForOwner, withStorageSession } from "@/lib/storage/server/request";
 import { StorageError } from "@/lib/storage/server/error";
 
 export const maxDuration = 120;
 
 export async function POST(request: Request) {
-  try {
-    assertSameOrigin(request);
-    const { user } = await requireStorageSession(request.headers);
+  return withStorageSession(request, async ({ user }) => {
     const url = new URL(request.url);
     const source = (await listStorageSources(user.id)).find(item =>
       item.id === url.searchParams.get("sourceId") && item.rootFolderId);
@@ -84,7 +82,5 @@ export async function POST(request: Request) {
       }
     }
     return Response.json({ failed, skipped }, { headers: NO_STORE });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

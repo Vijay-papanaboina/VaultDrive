@@ -3,30 +3,26 @@ import { database } from "@/lib/database";
 import { parseVaultRecord } from "@/lib/vault-record";
 import { readStorageJson } from "@/lib/storage/server/body";
 import { StorageError } from "@/lib/storage/server/error";
-import { assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, withStorageSession } from "@/lib/storage/server/request";
 
-async function vaultSource(request: Request) {
-  const { user } = await requireStorageSession(request.headers);
+async function vaultSource(request: Request, ownerId: string) {
   const sourceId = new URL(request.url).searchParams.get("sourceId");
-  const source = sourceId && await requireActiveSource(user.id, sourceId);
+  const source = sourceId && await requireActiveSource(ownerId, sourceId);
   if (!source) throw new StorageError("Storage source not found.", 404);
   return source;
 }
 
 export async function GET(request: Request) {
-  try {
-    const source = await vaultSource(request);
+  return withStorageSession(request, async ({ user }) => {
+    const source = await vaultSource(request, user.id);
     const { rows } = await database.query("SELECT envelope FROM vault_keys WHERE owner_id = $1 AND source_id = $2", [source.ownerId, source.id]);
     return Response.json({ record: rows[0]?.envelope ?? null }, { headers: NO_STORE });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }
 
 export async function PUT(request: Request) {
-  try {
-    assertSameOrigin(request);
-    const source = await vaultSource(request);
+  return withStorageSession(request, async ({ user }) => {
+    const source = await vaultSource(request, user.id);
     const { record, previous } = await readStorageJson(request, 2048);
     let envelope;
     try {
@@ -51,7 +47,5 @@ export async function PUT(request: Request) {
       );
     if (result.rowCount !== 1) throw new StorageError("Vault changed. Reload and unlock again.", 409);
     return Response.json({ saved: true }, { headers: NO_STORE });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

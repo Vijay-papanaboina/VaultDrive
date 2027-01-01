@@ -3,7 +3,7 @@ import { getOwnedSource } from "@/lib/storage/server/connections";
 import { StorageError } from "@/lib/storage/server/error";
 import { forgetS3Access, parseS3Settings, s3WorkloadRoleArn, s3Error, verifyS3Source } from "@/lib/storage/server/s3-access";
 import { activateS3Source, getS3Settings, setS3Permissions } from "@/lib/storage/server/s3-connections";
-import { appOrigin, assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, appOrigin, withStorageSession } from "@/lib/storage/server/request";
 import { storageBrowsePath } from "@/lib/storage-paths";
 
 function redirectTo(path: string) {
@@ -14,9 +14,7 @@ function redirectTo(path: string) {
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ sourceId: string }> }) {
-  try {
-    assertSameOrigin(request);
-    const { user } = await requireStorageSession(request.headers);
+  return withStorageSession(request, async ({ user }) => {
     const { sourceId } = await params;
     const source = await getOwnedSource(user.id, sourceId);
     if (source?.provider !== "s3") throw new StorageError("Amazon S3 connection not found.", 404);
@@ -68,7 +66,5 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
       throw new StorageError("This connection setup expired. Start again from Sources.", 409);
     }
     return redirectTo(storageBrowsePath(source.id));
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

@@ -1,12 +1,10 @@
-import { NO_STORE, storageConnector, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, storageConnectorForOwner, withStorageSession } from "@/lib/storage/server/request";
 
 export async function GET(request: Request, { params }: { params: Promise<{ sourceId: string }> }) {
-  try {
+  return withStorageSession(request, async ({ user }) => {
     const { sourceId } = await params;
-    const connector = await storageConnector(request, sourceId);
+    const connector = await storageConnectorForOwner(user.id, sourceId);
     const parentId = new URL(request.url).searchParams.get("parentId") ?? "root";
     return Response.json({ folders: await connector.listFolders(parentId, request.signal) }, { headers: NO_STORE });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  }, { cached: true });
 }

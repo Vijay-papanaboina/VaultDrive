@@ -1,11 +1,9 @@
 import { startOAuth } from "@/lib/storage/server/oauth";
 import { googleStorageConfig, GOOGLE_DRIVE_SCOPE, GOOGLE_READ_SCOPE } from "@/lib/storage/server/google-credentials";
-import { appOrigin, assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, appOrigin, withStorageSession } from "@/lib/storage/server/request";
 
 export async function POST(request: Request) {
-  try {
-    assertSameOrigin(request);
-    const { user, session } = await requireStorageSession(request.headers);
+  return withStorageSession(request, async ({ user, session }) => {
     let config;
     try {
       config = googleStorageConfig();
@@ -29,7 +27,5 @@ export async function POST(request: Request) {
       code_challenge_method: "S256",
     }).toString();
     return new Response(null, { status: 303, headers: { ...NO_STORE, Location: authorize.href, "Referrer-Policy": "no-referrer" } });
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

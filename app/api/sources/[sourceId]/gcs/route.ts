@@ -4,7 +4,7 @@ import { StorageError } from "@/lib/storage/server/error";
 import { forgetGcsAccess, gcsBrokerConfig } from "@/lib/storage/server/gcs-access";
 import { verifyGcsSource } from "@/lib/storage/server/gcs-connector";
 import { activateGcsSource, getGcsSettings, parseGcsSettings, setGcsPermissions } from "@/lib/storage/server/gcs-connections";
-import { appOrigin, assertSameOrigin, NO_STORE, requireStorageSession, storageErrorResponse } from "@/lib/storage/server/request";
+import { NO_STORE, appOrigin, withStorageSession } from "@/lib/storage/server/request";
 import { storageBrowsePath } from "@/lib/storage-paths";
 
 function redirectTo(path: string) {
@@ -15,9 +15,7 @@ function redirectTo(path: string) {
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ sourceId: string }> }) {
-  try {
-    assertSameOrigin(request);
-    const { user } = await requireStorageSession(request.headers);
+  return withStorageSession(request, async ({ user }) => {
     const { sourceId } = await params;
     const source = await getOwnedSource(user.id, sourceId);
     if (source?.provider !== "gcs") throw new StorageError("Google Cloud Storage connection not found.", 404);
@@ -70,7 +68,5 @@ export async function POST(request: Request, { params }: { params: Promise<{ sou
       throw new StorageError("This connection setup expired. Start again from Sources.", 409);
     }
     return redirectTo(storageBrowsePath(source.id));
-  } catch (error) {
-    return storageErrorResponse(error);
-  }
+  });
 }

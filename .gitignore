@@ -50,3 +50,4 @@ database.sqlite
 
 # local test assets
 ignore
+vlc-bridge/
