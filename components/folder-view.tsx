@@ -10,11 +10,13 @@ import { DecryptionErrorDialog } from "@/components/decryption-error-dialog";
 import { DriveFileBrowser } from "@/components/drive-file-browser";
 import FolderLoading from "@/app/drive/[folderId]/loading";
 import type { DriveFolder, BreadcrumbItem } from "@/types";
-import { Folder, Upload } from "lucide-react";
+import { Folder, Search, Upload } from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 import { UploadModal } from "@/components/upload-modal";
 import { fetchBreadcrumbs, fetchSubfolders } from "@/lib/drive-client";
 import { breadcrumbsToRelativePath } from "@/lib/drive-path";
+import { storageBrowsePath } from "@/lib/storage-paths";
 import { useDecryptionErrorPrompt } from "@/hooks/use-decryption-error-prompt";
 
 interface FolderViewProps {
@@ -80,8 +82,17 @@ export function FolderView({ folderId }: FolderViewProps) {
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Breadcrumb */}
-      {breadcrumbs.length > 0 && <BreadcrumbNav path={breadcrumbs} />}
+      {/* Breadcrumb & Recursive View Action */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>{breadcrumbs.length > 0 && <BreadcrumbNav path={breadcrumbs} />}</div>
+        <Link
+          href={storageBrowsePath(sourceId, folderId, true)}
+          className="flex items-center gap-1.5 rounded-lg border border-violet-500/30 bg-violet-500/10 px-2.5 py-1 text-xs font-medium text-violet-300 transition-colors hover:border-violet-400/60 hover:bg-violet-500/20"
+        >
+          <Search className="h-3.5 w-3.5" />
+          <span>Open in Recursive</span>
+        </Link>
+      </div>
 
       {/* Subfolders List */}
       {subFolders.length > 0 && (

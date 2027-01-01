@@ -48,6 +48,10 @@ const { POST: activate } = await import("../app/api/sources/[sourceId]/root/rout
 const { POST: disconnect } = await import("../app/api/sources/[sourceId]/disconnect/route.ts");
 const { GET: folders } = await import("../app/api/sources/[sourceId]/folders/route.ts");
 const { GET: path } = await import("../app/api/sources/[sourceId]/path/route.ts");
+const { POST: metadataBatch } = await import("../app/api/sources/[sourceId]/meta/batch/route.ts");
+const { fetchMetaBatch } = await import("../lib/drive-client.ts");
+const { decryptMetadataBatch } = await import("../lib/metadata-batch.ts");
+const { EncryptedMetaCache } = await import("../lib/encrypted-meta-cache.ts");
 const { GET: metadataList } = await import("../app/api/sources/[sourceId]/meta/route.ts");
 const { GET: metadata, PUT: updateMetadata, DELETE: trashMetadata } = await import("../app/api/sources/[sourceId]/meta/[fileId]/route.ts");
 const { POST: payload } = await import("../app/api/sources/[sourceId]/payload/[metaFileId]/route.ts");
@@ -1454,6 +1458,16 @@ async function testS3Pilot(owner, outsider) {
     );
     assert.equal(metadataBytesResponse.status, 200);
     assert.deepEqual(new Uint8Array(await metadataBytesResponse.arrayBuffer()), metadataBytes);
+    const batch = await metadataBatch(request(scoped + "/meta/batch", owner, {
+      method: "POST", contentType: "application/json", body: JSON.stringify({ ids: ["invalid", metaId] }),
+    }), context);
+    assert.equal(batch.status, 200);
+    const frames = Buffer.from(await batch.arrayBuffer());
+    assert.equal(frames.readUInt32BE(0), 0);
+    assert.equal(frames.readUInt32BE(4), 0);
+    assert.equal(frames.readUInt32BE(8), 1);
+    assert.equal(frames.readUInt32BE(12), metadataBytes.byteLength);
+    assert.deepEqual(new Uint8Array(frames.subarray(16)), metadataBytes);
 
     const payloadResponse = await payload(
       request(scoped + `/payload/${metaId}`, owner, { method: "POST" }),
@@ -1841,6 +1855,68 @@ try {
   assert.deepEqual((await crumbs.json()).path.map(({ id }) => id), ["vaultRoot", "vaultChild"]);
   const meta = await metadata(request(scoped + "/meta/meta", owner), { params: Promise.resolve({ sourceId, fileId: "meta" }) });
   assert.deepEqual(new Uint8Array(await meta.arrayBuffer()), Uint8Array.of(1, 2, 3));
+  const batchRoute = scoped + "/meta/batch";
+  const batchRequest = (actor, ids, sender = origin) => metadataBatch(request(batchRoute, actor, {
+    method: "POST", contentType: "application/json", body: JSON.stringify({ ids }), origin: sender,
+  }), context);
+  assert.equal((await batchRequest(outsider, ["meta"])).status, 404);
+  assert.equal((await batchRequest(cachedOwner, ["meta"], "https://other.example")).status, 403);
+  for (const invalid of [[], ["meta", "meta"], ["../meta"], Array(21).fill("meta")]) {
+    assert.equal((await batchRequest(cachedOwner, invalid)).status, 400);
+  }
+  const ids = Array.from({ length: 20 }, (_, index) => "batch" + index);
+  for (const [index, id] of ids.entries()) {
+    drive.set(id, file(id, index + ".meta", "application/octet-stream", ["vaultChild"], "3"));
+  }
+  const previousFetch = globalThis.fetch;
+  const query = mock.method(database, "query");
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    if (url !== batchRoute) return previousFetch(url, init);
+    requests.push(JSON.parse(init.body).ids);
+    return metadataBatch(new Request(origin + url, {
+      ...init, headers: { ...init.headers, Cookie: cachedOwner.cookie, Origin: origin },
+    }), context);
+  };
+  try {
+    const signal = new AbortController().signal;
+    const received = new Map();
+    for await (const { id, bytes } of fetchMetaBatch(sourceId, ids, signal)) received.set(id, bytes);
+    assert.deepEqual(requests, [ids]);
+    assert.equal(query.mock.callCount(), 1);
+    assert.match(query.mock.calls[0].arguments[0], /FROM storage_connections/);
+    for (const id of ids) assert.deepEqual(received.get(id), Uint8Array.of(1, 2, 3));
+    const mixed = new Map();
+    for await (const { id, bytes } of fetchMetaBatch(sourceId, [...ids, "outside", "meta"], signal)) mixed.set(id, bytes);
+    assert.equal(requests.length, 3);
+    assert.equal(mixed.get("outside"), undefined);
+    assert.deepEqual(mixed.get("meta"), Uint8Array.of(1, 2, 3));
+
+    const cache = new EncryptedMetaCache();
+    cache.set(drive.get(ids[0]), received.get(ids[0]));
+    const worker = new EventTarget();
+    worker.postMessage = ({ fileId, encryptedData }) => {
+      assert.deepEqual(encryptedData, Uint8Array.of(1, 2, 3));
+      queueMicrotask(() => worker.dispatchEvent(new MessageEvent("message", {
+        data: { fileId, success: true, result: { details: { name: fileId } } },
+      })));
+    };
+    const resolved = [];
+    const files = ids.slice(0, 3).map(id => drive.get(id));
+    const decrypt = () => decryptMetadataBatch(sourceId, cache, files, [worker], "fixture", signal, file => {
+      if (file.decrypted) resolved.push(file.driveFile.id);
+    });
+    await decrypt();
+    assert.deepEqual(requests.at(-1), ids.slice(1, 3));
+    await decrypt();
+    assert.equal(requests.length, 4);
+    assert.equal(resolved.length, 6);
+    console.log("PASS metadata batching, one connection lookup, source isolation, partial failures and cache reuse");
+  } finally {
+    query.mock.restore();
+    globalThis.fetch = previousFetch;
+    for (const id of ids) drive.delete(id);
+  }
   const denied = await upload(request(scoped + "/upload/meta", owner, {
     method: "POST", contentType: "application/json", body: JSON.stringify({ folderId: "outside", encryptedMetaSize: 3 }),
   }), { params: Promise.resolve({ sourceId, action: "meta" }) });

@@ -1,3 +1,4 @@
+import { MAX_ENCRYPTED_METADATA_BYTES, MAX_METADATA_BATCH_FILES } from "@/lib/metadata-limits";
 import { sessionFetch } from "@/lib/session-fetch";
 import type { BreadcrumbItem, DriveFolder, DriveMetaFile } from "@/types";
 import { storageApiPath } from "@/lib/storage-paths";
@@ -35,14 +36,66 @@ export async function fetchMetaList(sourceId: string, folderId: string, signal?:
   return data.files as DriveMetaFile[];
 }
 
-export async function fetchMetaBytes(
-  sourceId: string,
-  metaFileId: string,
-  signal?: AbortSignal
-): Promise<Uint8Array> {
-  const response = await sessionFetch(storageApiPath(sourceId, `meta/${encodeURIComponent(metaFileId)}`), { signal, cache: "no-store" });
-  if (!response.ok) throw new Error(`Failed to fetch metadata file: HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
+async function* readMetadataFrames(sourceId: string, ids: string[], signal: AbortSignal) {
+  const response = await sessionFetch(storageApiPath(sourceId, "meta/batch"), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids }), signal, cache: "no-store",
+  });
+  if (!response.ok || !response.body) throw new Error("Failed to fetch metadata: HTTP " + response.status);
+  const reader = response.body.getReader();
+  let chunk = new Uint8Array(0);
+  let offset = 0;
+  async function readExact(length: number) {
+    const bytes = new Uint8Array(length);
+    let written = 0;
+    while (written < length) {
+      signal.throwIfAborted();
+      if (offset === chunk.length) {
+        const result = await reader.read();
+        if (result.done) throw new Error("Incomplete metadata batch.");
+        chunk = result.value;
+        offset = 0;
+      }
+      const count = Math.min(length - written, chunk.length - offset);
+      bytes.set(chunk.subarray(offset, offset + count), written);
+      offset += count;
+      written += count;
+    }
+    return bytes;
+  }
+  const seen = new Set<number>();
+  try {
+    while (seen.size < ids.length) {
+      const header = new DataView((await readExact(8)).buffer);
+      const index = header.getUint32(0);
+      const length = header.getUint32(4);
+      if (index >= ids.length || seen.has(index) || length > MAX_ENCRYPTED_METADATA_BYTES) {
+        throw new Error("Invalid metadata batch.");
+      }
+      seen.add(index);
+      yield { id: ids[index], bytes: length ? await readExact(length) : undefined };
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+export async function* fetchMetaBatch(sourceId: string, fileIds: string[], signal: AbortSignal) {
+  const ids = [...new Set(fileIds)];
+  for (let start = 0; start < ids.length; start += MAX_METADATA_BATCH_FILES) {
+    const batch = ids.slice(start, start + MAX_METADATA_BATCH_FILES);
+    const remaining = new Set(batch);
+    try {
+      for await (const item of readMetadataFrames(sourceId, batch, signal)) {
+        remaining.delete(item.id);
+        yield item;
+      }
+    } catch {
+      signal.throwIfAborted();
+      for (const id of remaining) yield { id, bytes: undefined };
+    }
+  }
 }
 
 export async function trashMetaFile(

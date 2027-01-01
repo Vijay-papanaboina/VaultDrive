@@ -1,6 +1,5 @@
 import type { DriveMetaFile, MetaDetails, ProgressiveMetaFile } from "@/types";
 
-export const DOWNLOAD_CONCURRENCY = 20;
 export const DECRYPTION_STOPPED_ERROR = "Decryption stopped";
 
 export interface WorkerDecryptResult {

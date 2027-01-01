@@ -4,10 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { skipToken, useQueries, useQueryClient } from "@tanstack/react-query";
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
-import { fetchMetaBytes, fetchMetaList, fetchSubfolders } from "@/lib/drive-client";
+import { decryptMetadataBatch } from "@/lib/metadata-batch";
+import { fetchMetaList, fetchSubfolders } from "@/lib/drive-client";
 import {
-  createResolvedMetaFile,
-  decryptWithWorker,
   markUndecryptedFilesStopped,
   reconcileMetadataCache,
   replaceMetaFile,
@@ -83,37 +82,17 @@ export function useRecursiveMetaFiles(rootFolderId: string, rootFolderName?: str
       setIsDecrypting(true);
       const count = Math.min(DECRYPT_CONCURRENCY, jobs.length, navigator.hardwareConcurrency || DECRYPT_CONCURRENCY);
       while (workers.length < count) workers.push(new Worker(new URL("../lib/decrypt.worker.ts", import.meta.url)));
-      let cursor = 0;
-      await Promise.all(workers.slice(0, count).map(async (worker) => {
-        while (!signal.aborted && cursor < jobs.length) {
-          const { id, file } = jobs[cursor++];
-          const cacheKey = ["decrypted-folder", id];
-          const fileId = file.driveFile.id;
-          const apply = (next: ProgressiveMetaFile) => {
-            setFiles((previous) => replaceMetaFile(previous, fileId, next));
-            queryClient.setQueryData<ProgressiveMetaFile[]>(cacheKey, (previous) =>
-              previous ? replaceMetaFile(previous, fileId, next) : previous,
-            );
-          };
-          apply({ ...file, status: "downloading" });
-          try {
-            const cached = encryptedMeta.get(file.driveFile);
-            const bytes = cached ?? await fetchMetaBytes(sourceId, fileId, signal);
-            signal.throwIfAborted();
-            if (!cached) encryptedMeta.set(file.driveFile, bytes);
-            apply({ ...file, status: "decrypting" });
-            const result = await decryptWithWorker(worker, fileId, identity!, bytes, 30_000, signal);
-            if (!signal.aborted) apply(createResolvedMetaFile(file.driveFile, result));
-          } catch (error) {
-            if (!signal.aborted) {
-              apply(createResolvedMetaFile(file.driveFile, {
-                success: false,
-                error: error instanceof Error ? error.message : "Decryption failed.",
-              }));
-            }
-          }
-        }
-      }));
+      const foldersByFile = new Map(jobs.map(({ id, file }) => [file.driveFile.id, id]));
+      const apply = (next: ProgressiveMetaFile) => {
+        const fileId = next.driveFile.id;
+        const cacheKey = ["decrypted-folder", foldersByFile.get(fileId)];
+        setFiles(previous => replaceMetaFile(previous, fileId, next));
+        queryClient.setQueryData<ProgressiveMetaFile[]>(cacheKey, previous =>
+          previous ? replaceMetaFile(previous, fileId, next) : previous,
+        );
+      };
+      for (const { file } of jobs) apply({ ...file, status: "downloading" });
+      await decryptMetadataBatch(sourceId, encryptedMeta, jobs.map(job => job.file.driveFile), workers.slice(0, count), identity!, signal, apply);
       if (!signal.aborted) setIsDecrypting(false);
     }
 

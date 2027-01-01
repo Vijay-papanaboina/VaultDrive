@@ -4,18 +4,16 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCrypto } from "@/hooks/use-crypto";
 import { useStorageSource } from "@/hooks/use-storage-source";
-import { fetchMetaBytes, fetchMetaList } from "@/lib/drive-client";
+import { decryptMetadataBatch } from "@/lib/metadata-batch";
+import { fetchMetaList } from "@/lib/drive-client";
 import {
-  createResolvedMetaFile,
-  decryptWithWorker,
-  DOWNLOAD_CONCURRENCY,
   markUndecryptedFilesStopped,
   replaceMetaFile,
   revokeThumbnailUrls,
   reconcileMetadataCache,
   sortDriveFilesNewestFirst,
 } from "@/lib/meta-decryption";
-import type { ProgressiveMetaFile, DriveMetaFile, DecryptionStatus } from "@/types";
+import type { ProgressiveMetaFile, DriveMetaFile } from "@/types";
 
 interface UseMetaFilesResult {
   files: ProgressiveMetaFile[];
@@ -47,7 +45,6 @@ export function useMetaFiles(
   const [isDecrypting, setIsDecrypting] = useState(false);
   const [decryptError, setDecryptError] = useState<string | null>(null);
   const cancelRequestedRef = useRef(false);
-  const activeFetchesRef = useRef<Set<AbortController>>(new Set());
   const activeWorkersRef = useRef<Worker[]>([]);
   const decryptionAbortRef = useRef<AbortController | null>(null);
   const latestFilesRef = useRef<ProgressiveMetaFile[]>([]);
@@ -60,8 +57,6 @@ export function useMetaFiles(
     cancelRequestedRef.current = true;
     decryptionAbortRef.current?.abort();
     decryptionAbortRef.current = null;
-    activeFetchesRef.current.forEach((controller) => controller.abort());
-    activeFetchesRef.current.clear();
     activeWorkersRef.current.forEach((worker) => worker.terminate());
     activeWorkersRef.current = [];
     revokeThumbnailUrls(latestFilesRef.current);
@@ -89,8 +84,6 @@ export function useMetaFiles(
     cancelRequestedRef.current = true;
     decryptionAbortRef.current?.abort();
     decryptionAbortRef.current = null;
-    activeFetchesRef.current.forEach((controller) => controller.abort());
-    activeFetchesRef.current.clear();
     activeWorkersRef.current.forEach((worker) => worker.terminate());
     activeWorkersRef.current = [];
     setIsDecrypting(false);
@@ -112,7 +105,6 @@ export function useMetaFiles(
 
     let cancelled = false;
     cancelRequestedRef.current = false;
-    const activeFetches = activeFetchesRef.current;
     const decryptionAbort = new AbortController();
     decryptionAbortRef.current = decryptionAbort;
     const decryptedQueryKey = ["decrypted-folder", folderId];
@@ -127,19 +119,13 @@ export function useMetaFiles(
     publishListing();
     if (!filesToDecrypt.length) return;
 
-    const updateFileStatus = (fileId: string, status: DecryptionStatus) => {
+    const apply = (file: ProgressiveMetaFile) => {
       if (cancelled || cancelRequestedRef.current) return;
-      setFiles((prev) => {
-        const match = prev.find((f) => f.driveFile.id === fileId);
-        if (!match) return prev;
-        return replaceMetaFile(prev, fileId, { ...match, status });
-      });
-      queryClient.setQueryData<ProgressiveMetaFile[]>(decryptedQueryKey, (prev) => {
-        if (!prev) return prev;
-        const match = prev.find((f) => f.driveFile.id === fileId);
-        if (!match) return prev;
-        return replaceMetaFile(prev, fileId, { ...match, status });
-      });
+      const id = file.driveFile.id;
+      setFiles(prev => replaceMetaFile(prev, id, file));
+      queryClient.setQueryData<ProgressiveMetaFile[]>(decryptedQueryKey, prev =>
+        prev ? replaceMetaFile(prev, id, file) : prev
+      );
     };
 
     // Worker pool setup: dynamically capped at number of logical CPU cores (between 2 and 10)
@@ -151,88 +137,20 @@ export function useMetaFiles(
     }
     activeWorkersRef.current = workers;
 
-    let nextJobIndex = 0;
-
-    async function downloader() {
-      while (
-        nextJobIndex < filesToDecrypt.length &&
-        !cancelled &&
-        !cancelRequestedRef.current
-      ) {
-        const index = nextJobIndex++;
-        if (index >= filesToDecrypt.length) break;
-
-        const file = filesToDecrypt[index];
-
-        try {
-          updateFileStatus(file.id, "downloading");
-
-          // Fetch bytes on main thread (highly non-blocking I/O)
-          const controller = new AbortController();
-          activeFetches.add(controller);
-          let bytes: Uint8Array;
-          try {
-            const cached = encryptedMeta.get(file);
-            bytes = cached ?? await fetchMetaBytes(sourceId, file.id, controller.signal);
-            if (!cached && !cancelled && !cancelRequestedRef.current) encryptedMeta.set(file, bytes);
-          } finally {
-            activeFetches.delete(controller);
-          }
-
-          if (cancelled || cancelRequestedRef.current) break;
-
-          updateFileStatus(file.id, "decrypting");
-
-          // Delegate CPU heavy decryption to worker and await result
-          const worker = workers[index % workerCount];
-          const decrypted = await decryptWithWorker(
-            worker,
-            file.id,
-            passphrase!,
-            bytes,
-            30000,
-            decryptionAbort.signal
-          );
-
-          if (!cancelled && !cancelRequestedRef.current) {
-            const nextFile = createResolvedMetaFile(file, decrypted);
-            // Update React state purely
-            setFiles((prev) => replaceMetaFile(prev, file.id, nextFile));
-
-            // Update React Query Cache independently outside of React state updaters
-            queryClient.setQueryData<ProgressiveMetaFile[]>(decryptedQueryKey, (prev) => {
-              if (!prev) return prev;
-              return replaceMetaFile(prev, file.id, nextFile);
-            });
-          }
-        } catch (err) {
-          if (!cancelled && !cancelRequestedRef.current) {
-            const msg = err instanceof Error ? err.message : "Decryption failed";
-            const nextFile = createResolvedMetaFile(file, { success: false, error: msg });
-
-            // Update React state purely
-            setFiles((prev) => replaceMetaFile(prev, file.id, nextFile));
-
-            // Update React Query Cache independently outside of React state updaters
-            queryClient.setQueryData<ProgressiveMetaFile[]>(decryptedQueryKey, (prev) => {
-              if (!prev) return prev;
-              return replaceMetaFile(prev, file.id, nextFile);
-            });
-          }
-        }
-      }
-    }
-
     async function processDecryption() {
       setDecryptError(null);
-
-      // Start DOWNLOAD_CONCURRENCY concurrent download routines
-      const pool = Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, filesToDecrypt.length) }).map(() => downloader());
-      await Promise.all(pool);
-
-      if (!cancelled && !cancelRequestedRef.current) setIsDecrypting(false);
-      workers.forEach(worker => worker.terminate());
-      if (activeWorkersRef.current === workers) activeWorkersRef.current = [];
+      for (const file of currentFiles) {
+        if (!file.decrypted) apply({ ...file, status: "downloading" });
+      }
+      try {
+        await decryptMetadataBatch(sourceId, encryptedMeta, filesToDecrypt, workers, passphrase!, decryptionAbort.signal, apply);
+      } catch (error) {
+        if (!decryptionAbort.signal.aborted) setDecryptError(error instanceof Error ? error.message : "Decryption failed");
+      } finally {
+        if (!cancelled && !cancelRequestedRef.current) setIsDecrypting(false);
+        workers.splice(0).forEach(worker => worker.terminate());
+        if (activeWorkersRef.current === workers) activeWorkersRef.current = [];
+      }
     }
 
     processDecryption();
@@ -240,8 +158,6 @@ export function useMetaFiles(
     return () => {
       cancelled = true;
       decryptionAbort.abort();
-      activeFetches.forEach((controller) => controller.abort());
-      activeFetches.clear();
       workers.forEach((w) => w.terminate());
       if (activeWorkersRef.current === workers) activeWorkersRef.current = [];
       if (decryptionAbortRef.current === decryptionAbort) decryptionAbortRef.current = null;
